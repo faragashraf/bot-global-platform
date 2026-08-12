@@ -315,7 +315,34 @@
         },
         "success": {
           "created": "Draft product created.",
-          "updated": "Draft product updated."
+          "updated": "Draft product updated.",
+          "published": "Product published successfully.",
+          "archived": "Product archived successfully."
+        },
+        "lifecycle": {
+          "actions": {
+            "publish": "Publish",
+            "archive": "Archive",
+            "publishing": "Publishing",
+            "archiving": "Archiving",
+            "unavailable": "No lifecycle actions are available"
+          },
+          "confirm": {
+            "publishTitle": "Confirm publication",
+            "publishDescription": "Publish {{product}} and make it visible in the public catalog?",
+            "archiveTitle": "Confirm archive",
+            "archiveDescription": "Archive {{product}}? It will be removed from the public catalog but retained in management.",
+            "confirmPublish": "Publish product",
+            "confirmArchive": "Archive product",
+            "cancel": "Cancel"
+          },
+          "errors": {
+            "forbidden": "Your current session cannot change catalog lifecycle state.",
+            "notFound": "The product no longer exists. Refresh the catalog and try again.",
+            "conflict": "Lifecycle conflict: the product state changed and this action is no longer allowed.",
+            "publishValidation": "Publish validation failed. Review the draft content before publishing.",
+            "server": "The lifecycle action could not be completed. Try again."
+          }
         },
         "categories": {
           "app": "Application",
@@ -387,7 +414,9 @@
             "displayStatus": "Display status",
             "platforms": "Platforms",
             "technologies": "Technologies",
-            "listHint": "Enter one item per line"
+            "listHint": "Enter one item per line",
+            "optionalPairHint": "Complete this field in both languages or leave both empty before publishing.",
+            "pairedListHint": "Enter one item per line and keep the English and Arabic item counts aligned before publishing."
           },
           "links": {
             "title": "Product links",
@@ -398,6 +427,7 @@
             "url": "Absolute HTTP(S) URL",
             "labelEn": "English label",
             "labelAr": "Arabic label",
+            "optionalPairHint": "Provide both language labels or leave both empty before publishing.",
             "sortOrder": "Order"
           },
           "linkTypes": {

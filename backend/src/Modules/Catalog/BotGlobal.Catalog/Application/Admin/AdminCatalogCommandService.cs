@@ -6,7 +6,9 @@ using Microsoft.EntityFrameworkCore;
 
 namespace BotGlobal.Catalog.Application.Admin;
 
-public sealed class AdminCatalogCommandService(CatalogDbContext dbContext)
+public sealed class AdminCatalogCommandService(
+    CatalogDbContext dbContext,
+    TimeProvider timeProvider)
     : IAdminCatalogCommandService
 {
     public async Task<AdminCatalogCommandResult> CreateAsync(
@@ -55,11 +57,7 @@ public sealed class AdminCatalogCommandService(CatalogDbContext dbContext)
                 shapeError);
         }
 
-        var product = await dbContext.Products
-            .Include(candidate => candidate.Localizations)
-            .Include(candidate => candidate.Links)
-            .AsSplitQuery()
-            .SingleOrDefaultAsync(candidate => candidate.Id == id, cancellationToken);
+        var product = await FindProductAsync(id, cancellationToken);
 
         if (product is null)
         {
@@ -97,6 +95,64 @@ public sealed class AdminCatalogCommandService(CatalogDbContext dbContext)
         catch (DbUpdateException exception) when (IsUniqueConstraintViolation(exception))
         {
             return DuplicateIdentity();
+        }
+    }
+
+    public async Task<AdminCatalogCommandResult> PublishAsync(
+        Guid id,
+        CancellationToken cancellationToken = default)
+    {
+        var product = await FindProductAsync(id, cancellationToken);
+        if (product is null)
+        {
+            return NotFound();
+        }
+
+        if (product.PublicationStatus != PublicationStatus.Draft)
+        {
+            return LifecycleConflict("Only draft catalog products can be published.");
+        }
+
+        try
+        {
+            product.Publish(timeProvider.GetUtcNow());
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return AdminCatalogCommandResult.Success(
+                AdminCatalogProductMapper.ToDetail(product));
+        }
+        catch (CatalogDomainException)
+        {
+            return AdminCatalogCommandResult.Failed(
+                AdminCatalogCommandFailureKind.Validation,
+                "The product does not satisfy the catalog rules required for publication.");
+        }
+    }
+
+    public async Task<AdminCatalogCommandResult> ArchiveAsync(
+        Guid id,
+        CancellationToken cancellationToken = default)
+    {
+        var product = await FindProductAsync(id, cancellationToken);
+        if (product is null)
+        {
+            return NotFound();
+        }
+
+        if (product.PublicationStatus != PublicationStatus.Published)
+        {
+            return LifecycleConflict("Only published catalog products can be archived.");
+        }
+
+        try
+        {
+            product.Archive();
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return AdminCatalogCommandResult.Success(
+                AdminCatalogProductMapper.ToDetail(product));
+        }
+        catch (CatalogDomainException)
+        {
+            return LifecycleConflict("The product can no longer be archived.");
         }
     }
 
@@ -163,6 +219,15 @@ public sealed class AdminCatalogCommandService(CatalogDbContext dbContext)
                     (!excludedId.HasValue || candidate.Id != excludedId.Value),
                 cancellationToken);
 
+    private async Task<Product?> FindProductAsync(
+        Guid id,
+        CancellationToken cancellationToken) =>
+        await dbContext.Products
+            .Include(candidate => candidate.Localizations)
+            .Include(candidate => candidate.Links)
+            .AsSplitQuery()
+            .SingleOrDefaultAsync(candidate => candidate.Id == id, cancellationToken);
+
     private static bool InvalidShape(
         IAdminCatalogProductWriteRequest? request,
         out string detail)
@@ -224,6 +289,16 @@ public sealed class AdminCatalogCommandService(CatalogDbContext dbContext)
         AdminCatalogCommandResult.Failed(
             AdminCatalogCommandFailureKind.Conflict,
             "A catalog product already uses this category and slug.");
+
+    private static AdminCatalogCommandResult NotFound() =>
+        AdminCatalogCommandResult.Failed(
+            AdminCatalogCommandFailureKind.NotFound,
+            "No catalog product matches the requested identifier.");
+
+    private static AdminCatalogCommandResult LifecycleConflict(string detail) =>
+        AdminCatalogCommandResult.Failed(
+            AdminCatalogCommandFailureKind.Conflict,
+            detail);
 
     private static AdminCatalogCommandResult DomainValidation(CatalogDomainException exception) =>
         AdminCatalogCommandResult.Failed(

@@ -96,4 +96,28 @@ describe('AdminCatalogService', () => {
     expect(request.request.withCredentials).toBe(true);
     request.flush({});
   });
+
+  it('publishes a product with an authenticated lifecycle request', () => {
+    service.publishProduct('draft/id').subscribe();
+
+    const request = http.expectOne(
+      '/api/admin/catalog/products/draft%2Fid/publish'
+    );
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toBeNull();
+    expect(request.request.withCredentials).toBe(true);
+    request.flush({});
+  });
+
+  it('archives a product with an authenticated lifecycle request', () => {
+    service.archiveProduct('published/id').subscribe();
+
+    const request = http.expectOne(
+      '/api/admin/catalog/products/published%2Fid/archive'
+    );
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body).toBeNull();
+    expect(request.request.withCredentials).toBe(true);
+    request.flush({});
+  });
 });

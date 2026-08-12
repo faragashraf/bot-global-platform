@@ -78,6 +78,94 @@
   color: var(--bgp-green);
 }
 
+.catalog-management__lifecycle-error {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+  padding: .75rem 1rem;
+  border: 1px solid color-mix(in srgb, var(--bgp-red) 45%, var(--bgp-border));
+  border-radius: var(--bgp-radius-md);
+  background: color-mix(in srgb, var(--bgp-red) 8%, var(--bgp-surface));
+  color: var(--bgp-text);
+  font-size: .84rem;
+  font-weight: 700;
+}
+
+.catalog-management__lifecycle-error i {
+  color: var(--bgp-red);
+}
+
+.catalog-confirmation {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .9rem;
+  padding: 1rem;
+  border: 1px solid color-mix(in srgb, var(--bgp-violet) 40%, var(--bgp-border));
+  border-radius: var(--bgp-radius-md);
+  background: color-mix(in srgb, var(--bgp-violet) 7%, var(--bgp-surface));
+}
+
+.catalog-confirmation > i {
+  color: var(--bgp-violet);
+  font-size: 1.25rem;
+}
+
+.catalog-confirmation h2 {
+  margin: 0;
+  font-size: .95rem;
+}
+
+.catalog-confirmation p {
+  margin: .25rem 0 0;
+  color: var(--bgp-text-muted);
+  font-size: .8rem;
+  line-height: 1.55;
+}
+
+.catalog-confirmation__actions,
+.catalog-table__actions {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+}
+
+.catalog-confirmation__actions button,
+.catalog-table__lifecycle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  min-height: 2.15rem;
+  padding-inline: .7rem;
+  border: 1px solid var(--bgp-border);
+  border-radius: .55rem;
+  background: var(--bgp-text);
+  color: var(--bgp-page);
+  font: inherit;
+  font-size: .72rem;
+  font-weight: 800;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.catalog-confirmation__actions .secondary,
+.catalog-table__lifecycle {
+  background: var(--bgp-surface-soft);
+  color: var(--bgp-text);
+}
+
+.catalog-confirmation__actions .archive,
+.catalog-table__lifecycle--archive {
+  color: var(--bgp-red);
+}
+
+.catalog-confirmation__actions button:disabled,
+.catalog-table__lifecycle:disabled {
+  cursor: wait;
+  opacity: .58;
+}
+
 .catalog-management__count {
   display: grid;
   min-width: 7rem;
@@ -201,7 +289,7 @@
 
 .catalog-table {
   width: 100%;
-  min-width: 58rem;
+  min-width: 64rem;
   border-collapse: collapse;
 }
 
@@ -346,5 +434,14 @@
   .catalog-field--search,
   .catalog-management__filter-actions {
     grid-column: auto;
+  }
+
+  .catalog-confirmation {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .catalog-confirmation__actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
   }
 }

@@ -140,11 +140,17 @@
               <label class="authoring-field">
                 <span>{{ 'auth.management.catalogWorkspace.authoring.links.labelEn' | translate }}</span>
                 <input type="text" formControlName="labelEn" />
+                <small>
+                  {{ 'auth.management.catalogWorkspace.authoring.links.optionalPairHint' | translate }}
+                </small>
               </label>
 
               <label class="authoring-field">
                 <span>{{ 'auth.management.catalogWorkspace.authoring.links.labelAr' | translate }}</span>
                 <input type="text" formControlName="labelAr" dir="rtl" />
+                <small>
+                  {{ 'auth.management.catalogWorkspace.authoring.links.optionalPairHint' | translate }}
+                </small>
               </label>
 
               <label class="authoring-field authoring-field--order">
@@ -212,6 +218,9 @@
     <label class="authoring-field">
       <span>{{ 'auth.management.catalogWorkspace.authoring.localizations.displayStatus' | translate }}</span>
       <input type="text" formControlName="displayStatus" />
+      <small>
+        {{ 'auth.management.catalogWorkspace.authoring.localizations.optionalPairHint' | translate }}
+      </small>
     </label>
 
     <label class="authoring-field authoring-field--full">
@@ -237,13 +246,13 @@
     <label class="authoring-field">
       <span>{{ 'auth.management.catalogWorkspace.authoring.localizations.platforms' | translate }}</span>
       <textarea rows="4" formControlName="platforms"></textarea>
-      <small>{{ 'auth.management.catalogWorkspace.authoring.localizations.listHint' | translate }}</small>
+      <small>{{ 'auth.management.catalogWorkspace.authoring.localizations.pairedListHint' | translate }}</small>
     </label>
 
     <label class="authoring-field">
       <span>{{ 'auth.management.catalogWorkspace.authoring.localizations.technologies' | translate }}</span>
       <textarea rows="4" formControlName="technologies"></textarea>
-      <small>{{ 'auth.management.catalogWorkspace.authoring.localizations.listHint' | translate }}</small>
+      <small>{{ 'auth.management.catalogWorkspace.authoring.localizations.pairedListHint' | translate }}</small>
     </label>
   </div>
 </ng-template>

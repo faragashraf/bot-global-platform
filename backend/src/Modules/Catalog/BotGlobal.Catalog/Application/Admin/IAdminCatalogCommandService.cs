@@ -12,4 +12,12 @@ public interface IAdminCatalogCommandService
         Guid id,
         UpdateCatalogProductRequest? request,
         CancellationToken cancellationToken = default);
+
+    Task<AdminCatalogCommandResult> PublishAsync(
+        Guid id,
+        CancellationToken cancellationToken = default);
+
+    Task<AdminCatalogCommandResult> ArchiveAsync(
+        Guid id,
+        CancellationToken cancellationToken = default);
 }

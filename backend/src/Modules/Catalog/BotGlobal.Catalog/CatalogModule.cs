@@ -35,6 +35,7 @@ public static class CatalogModule
 
         services.AddScoped<IAdminCatalogQueryService, AdminCatalogQueryService>();
         services.AddScoped<IAdminCatalogCommandService, AdminCatalogCommandService>();
+        services.AddSingleton(TimeProvider.System);
 
         return services;
     }

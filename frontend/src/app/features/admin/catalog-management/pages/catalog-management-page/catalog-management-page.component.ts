@@ -20,6 +20,13 @@ import {
 } from '../../models/admin-catalog.model';
 
 type FeaturedFilter = 'all' | 'featured' | 'standard';
+type LifecycleAction = 'publish' | 'archive';
+type SuccessState = 'created' | 'updated' | 'published' | 'archived';
+
+interface LifecycleConfirmation {
+  readonly action: LifecycleAction;
+  readonly product: AdminCatalogProduct;
+}
 
 @Component({
   selector: 'bgp-catalog-management-page',
@@ -38,9 +45,12 @@ export class CatalogManagementPageComponent {
   readonly loading = signal(false);
   readonly error = signal<string | null>(null);
   readonly total = signal(0);
-  readonly saved = signal<'created' | 'updated' | null>(
+  readonly success = signal<SuccessState | null>(
     this.readSavedState()
   );
+  readonly lifecycleConfirmation = signal<LifecycleConfirmation | null>(null);
+  readonly lifecyclePending = signal<LifecycleConfirmation | null>(null);
+  readonly lifecycleError = signal<string | null>(null);
 
   search = '';
   category: AdminCatalogCategory | '' = '';
@@ -110,6 +120,54 @@ export class CatalogManagementPageComponent {
     this.load();
   }
 
+  requestLifecycle(
+    product: AdminCatalogProduct,
+    action: LifecycleAction
+  ): void {
+    if (this.lifecyclePending()) return;
+
+    this.success.set(null);
+    this.lifecycleError.set(null);
+    this.lifecycleConfirmation.set({ product, action });
+  }
+
+  cancelLifecycle(): void {
+    if (!this.lifecyclePending()) {
+      this.lifecycleConfirmation.set(null);
+    }
+  }
+
+  confirmLifecycle(): void {
+    const confirmation = this.lifecycleConfirmation();
+    if (!confirmation || this.lifecyclePending()) return;
+
+    this.lifecycleError.set(null);
+    this.lifecyclePending.set(confirmation);
+    const operation = confirmation.action === 'publish'
+      ? this.catalog.publishProduct(confirmation.product.id)
+      : this.catalog.archiveProduct(confirmation.product.id);
+
+    operation
+      .pipe(finalize(() => this.lifecyclePending.set(null)))
+      .subscribe({
+        next: () => {
+          this.lifecycleConfirmation.set(null);
+          this.success.set(
+            confirmation.action === 'publish' ? 'published' : 'archived'
+          );
+          this.load();
+        },
+        error: (error: HttpErrorResponse) => {
+          this.lifecycleError.set(this.lifecycleErrorKey(error));
+        }
+      });
+  }
+
+  isPending(product: AdminCatalogProduct, action: LifecycleAction): boolean {
+    const pending = this.lifecyclePending();
+    return pending?.product.id === product.id && pending.action === action;
+  }
+
   displayName(product: AdminCatalogProduct): string {
     const preferred =
       this.language.language() === 'ar'
@@ -127,8 +185,24 @@ export class CatalogManagementPageComponent {
     return `auth.management.catalogWorkspace.statuses.${status}`;
   }
 
-  private readSavedState(): 'created' | 'updated' | null {
+  private readSavedState(): SuccessState | null {
     const value = this.route.snapshot.queryParamMap.get('saved');
     return value === 'created' || value === 'updated' ? value : null;
+  }
+
+  private lifecycleErrorKey(error: HttpErrorResponse): string {
+    switch (error.status) {
+      case 401:
+      case 403:
+        return 'auth.management.catalogWorkspace.lifecycle.errors.forbidden';
+      case 404:
+        return 'auth.management.catalogWorkspace.lifecycle.errors.notFound';
+      case 409:
+        return 'auth.management.catalogWorkspace.lifecycle.errors.conflict';
+      case 422:
+        return 'auth.management.catalogWorkspace.lifecycle.errors.publishValidation';
+      default:
+        return 'auth.management.catalogWorkspace.lifecycle.errors.server';
+    }
   }
 }
