@@ -93,6 +93,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.graphics.graphicsLayer
 import com.botglobal.mobile.platform.chat.ChatConversation
+import com.botglobal.mobile.platform.chat.ChatPendingActivity
 import com.botglobal.mobile.platform.chat.ChatTextFailure
 import com.botglobal.mobile.platform.chat.ChatVoiceFailure
 import com.botglobal.mobile.platform.chat.ChatVoiceLoadState
@@ -287,8 +288,15 @@ internal fun nqrbChatStrings(languageTag: String) = if (languageTag.startsWith("
 internal fun NqrbChatListScreen(languageTag: String, snapshot: ChatSnapshot, appState: NqrbAppState,
     callTime: (String, String) -> NqrbCallTime = ::basicCallTime) {
     val strings = nqrbChatStrings(languageTag)
+    val presenceStrings = nqrbStrings(languageTag)
     val colors = LocalNqrbColors.current
     val localOnly by appState.chatLocalOnly.collectAsState()
+    val directory by appState.callingDirectory.state.collectAsState()
+    val contactBook by appState.contactBook.state.collectAsState()
+    val presenceTime = rememberNqrbPresenceTime(directory.participants)
+    val blockedMembershipIds = remember(contactBook.blockedAccounts) {
+        contactBook.blockedAccounts.mapTo(mutableSetOf()) { it.membershipId }
+    }
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     Column(Modifier.widthIn(max = NqrbLayout.ThreadMaxWidth).fillMaxSize().padding(NqrbSpacing.Lg), verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
         ChatHeader(
@@ -347,14 +355,34 @@ internal fun NqrbChatListScreen(languageTag: String, snapshot: ChatSnapshot, app
                                         color = if (failed) colors.destructive else colors.textSecondary, maxLines = 1,
                                         overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.End)
                                 }
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    val activityLabel = snapshot.realtimeActivities[conversation.conversationId]?.let { chatRealtimeActivityLabel(it.activity, strings) }
-                                    Text(activityLabel ?: if (latest != null) { if (latest.kind == "voice") strings.voiceNote else latest.text ?: strings.messageHint }
-                                        else activity.pending?.let { it.text?.text ?: strings.voiceNote } ?: strings.messageHint,
-                                        Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
-                                        color = if (activityLabel != null) colors.accent else colors.textSecondary,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
+                                val blocked = conversation.counterpartReference?.let(blockedMembershipIds::contains) == true
+                                val activityLabel = if (blocked) null else snapshot.realtimeActivities[conversation.conversationId]
+                                    ?.let { chatRealtimeActivityLabel(it.activity, strings) }
+                                val presence = nqrbConversationPresence(
+                                    presenceStrings,
+                                    conversation,
+                                    directory,
+                                    blockedMembershipIds,
+                                    nowEpochMillis = presenceTime,
+                                )
+                                Text(
+                                    activityLabel ?: presence.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = when {
+                                        activityLabel != null -> colors.accent
+                                        presence.isOnline -> colors.presenceOnline
+                                        else -> colors.textSecondary
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    chatConversationPreview(latest, activity.pending, strings),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
@@ -391,6 +419,17 @@ internal fun chatRecencyLabel(time: NqrbCallTime): String =
 internal fun chatConversationDisplayName(conversation: ChatConversation?, strings: NqrbChatStrings): String =
     conversation?.counterpartDisplayName?.takeIf(String::isNotBlank) ?: strings.participantUnavailable
 
+internal fun chatConversationPreview(
+    latest: ChatMessage?,
+    pending: ChatPendingActivity?,
+    strings: NqrbChatStrings,
+): String = when {
+    latest?.kind == "voice" -> strings.voiceNote
+    latest != null -> latest.text ?: strings.messageHint
+    pending != null -> pending.text?.text ?: strings.voiceNote
+    else -> strings.messageHint
+}
+
 internal fun chatRealtimeActivityLabel(activity: ChatRealtimeActivity, strings: NqrbChatStrings): String? = when (activity) {
     ChatRealtimeActivity.Typing -> strings.peerTyping
     ChatRealtimeActivity.Recording -> strings.peerRecording
@@ -407,6 +446,7 @@ internal fun NqrbChatThreadScreen(
     callTime: (String, String) -> NqrbCallTime = ::basicCallTime,
 ) {
     val strings = nqrbChatStrings(languageTag)
+    val presenceStrings = nqrbStrings(languageTag)
     val colors = LocalNqrbColors.current
     val conversation = snapshot.conversations.firstOrNull { it.conversationId == snapshot.selectedConversationId }
     val conversationId = conversation?.conversationId
@@ -415,7 +455,14 @@ internal fun NqrbChatThreadScreen(
     val authentication by appState.identity.state.collectAsState()
     val localOnly by appState.chatLocalOnly.collectAsState()
     val displayName = chatConversationDisplayName(conversation, strings)
-    val realtimeStatus = conversationId?.let { snapshot.realtimeActivities[it] }?.let { chatRealtimeActivityLabel(it.activity, strings) }
+    val blockedMembershipIds = remember(contactBook.blockedAccounts) {
+        contactBook.blockedAccounts.mapTo(mutableSetOf()) { it.membershipId }
+    }
+    val blocked = conversation?.counterpartReference?.let(blockedMembershipIds::contains) == true
+    val realtimeStatus = if (blocked) null else conversationId?.let { snapshot.realtimeActivities[it] }
+        ?.let { chatRealtimeActivityLabel(it.activity, strings) }
+    val presenceTime = rememberNqrbPresenceTime(directory.participants)
+    val presence = nqrbConversationPresence(presenceStrings, conversation, directory, blockedMembershipIds, presenceTime)
     val callTarget = remember(
         authentication,
         directory,
@@ -483,9 +530,9 @@ internal fun NqrbChatThreadScreen(
     DisposableEffect(conversationId) {
         onDispose { conversationId?.let { appState.setChatTyping(it, false) } }
     }
-    LaunchedEffect(conversationId, text, recordingState) {
+    LaunchedEffect(conversationId, text) {
         val id = conversationId ?: return@LaunchedEffect
-        val active = text.isNotBlank() && recordingState != NqrbChatRecordingState.Recording
+        val active = text.isNotBlank()
         appState.setChatTyping(id, active)
         if (active) {
             delay(3_500)
@@ -505,7 +552,8 @@ internal fun NqrbChatThreadScreen(
     Column(Modifier.widthIn(max = NqrbLayout.ThreadMaxWidth).fillMaxSize().imePadding()) {
         ChatHeader(
             title = displayName,
-            subtitle = realtimeStatus,
+            subtitle = realtimeStatus ?: presence.label,
+            subtitleOnline = realtimeStatus == null && presence.isOnline,
             back = strings.back,
             onBack = appState::leaveChat,
             callTarget = callTarget,
@@ -784,6 +832,7 @@ private fun ChatStatePane(title: String, body: String, modifier: Modifier = Modi
 private fun ChatHeader(
     title: String,
     subtitle: String? = null,
+    subtitleOnline: Boolean = false,
     back: String,
     onBack: () -> Unit,
     callTarget: NqrbChatCallTarget? = null,
@@ -813,7 +862,8 @@ private fun ChatHeader(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text(title, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.labelMedium, color = colors.accent,
+                if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.labelMedium,
+                    color = if (subtitleOnline) colors.presenceOnline else colors.accent,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (callTarget != null) {

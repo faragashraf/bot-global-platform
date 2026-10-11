@@ -64,6 +64,7 @@ import com.botglobal.mobile.platform.chat.ChatVoiceDraft
 import com.botglobal.mobile.platform.chat.ChatVoicePlayer
 import com.botglobal.mobile.platform.chat.ChatVoiceRecorder
 import com.botglobal.mobile.platform.chat.ChatMessage
+import com.botglobal.mobile.platform.chat.ChatRealtimeActivity
 import com.botglobal.mobile.platform.chat.timeline
 import com.botglobal.mobile.platform.chat.UnavailableChatVoicePlayer
 import com.botglobal.mobile.platform.chat.UnavailableChatVoiceRecorder
@@ -111,6 +112,14 @@ enum class NqrbDestination {
 }
 
 enum class NqrbChatRecordingState { Idle, NeedsPermission, NeedsStorageDisclosure, Recording, Finalizing, Sending, Preview, AutoStoppedPreview, Unavailable, ActiveCall, CallInterrupted, BackgroundInterrupted, AudioInterrupted, PermissionDenied, PermissionPermanentlyDenied, PlaybackUnavailable, StorageUnavailable }
+
+private enum class ChatRecordingIntentPhase { Starting, Recording }
+
+private data class ChatRecordingIntent(
+    val generation: Long = 0,
+    val binding: NqrbChatActivityBinding? = null,
+    val phase: ChatRecordingIntentPhase? = null,
+)
 
 data class NqrbChatVoicePlaybackState(
     val conversationId: String,
@@ -262,6 +271,8 @@ class NqrbAppState(
     private val reviewWorkflowBlockers = MutableStateFlow<Set<String>>(emptySet())
     private val mutableChatRecordingState = MutableStateFlow(NqrbChatRecordingState.Idle)
     val chatRecordingState = mutableChatRecordingState.asStateFlow()
+    private val chatRecordingIntent = MutableStateFlow(ChatRecordingIntent())
+    private val chatRecordingLifecycleMutex = Mutex()
     private val mutableChatVoiceDraft = MutableStateFlow<ChatVoiceDraft?>(null)
     val chatVoiceDraft = mutableChatVoiceDraft.asStateFlow()
     private var visibleChatRead: Pair<String, Long>? = null
@@ -283,6 +294,41 @@ class NqrbAppState(
     private val chatPlaybackSuspended = MutableStateFlow(false)
     private val mutableChatVoicePlayback = MutableStateFlow<NqrbChatVoicePlaybackState?>(null)
     val chatVoicePlayback = mutableChatVoicePlayback.asStateFlow()
+    private val chatActivityPublisher = NqrbChatActivityPublisher(
+        scope = callActionScope,
+        currentSnapshot = { chat.state.value },
+    ) { binding, activity ->
+        val snapshot = chat.state.value
+        if (snapshot.account == binding.account && snapshot.accountGeneration == binding.accountGeneration) {
+            when (activity) {
+                ChatRealtimeActivity.Typing -> chat.setTyping(binding.conversationId, true)
+                ChatRealtimeActivity.Recording -> chat.setRecording(binding.conversationId, true)
+                ChatRealtimeActivity.Idle -> chat.setTyping(binding.conversationId, false)
+            }
+        }
+    }
+
+    private fun chatActivityBinding(conversationId: String? = chat.state.value.selectedConversationId): NqrbChatActivityBinding? {
+        val snapshot = chat.state.value
+        val selected = conversationId ?: return null
+        val account = snapshot.account ?: return null
+        if (snapshot.selectedConversationId != selected) return null
+        return NqrbChatActivityBinding(account, snapshot.accountGeneration, selected)
+    }
+
+    private fun bindChatActivity(conversationId: String? = chat.state.value.selectedConversationId) {
+        chatActivityBinding(conversationId)?.let(chatActivityPublisher::bind)
+    }
+
+    private suspend fun runChatLifecycleCleanup(action: suspend () -> Unit) {
+        try {
+            action()
+        } catch (cancelled: CancellationException) {
+            mutableAccountActionState.value = NqrbAccountActionState.Idle
+            throw cancelled
+        } catch (_: Exception) {
+        }
+    }
 
     private fun invalidateChatPlayback(): Long {
         mutableChatVoicePlayback.value = null
@@ -300,6 +346,107 @@ class NqrbAppState(
         directChatEntryJob?.cancel()
         directChatEntryJob = null
         mutableDirectChatEntryState.value = NqrbDirectChatEntryState.Idle
+    }
+
+    private fun beginChatRecordingIntent(binding: NqrbChatActivityBinding): ChatRecordingIntent? {
+        while (true) {
+            val previous = chatRecordingIntent.value
+            if (previous.binding != null) return null
+            val next = ChatRecordingIntent(
+                generation = previous.generation + 1,
+                binding = binding,
+                phase = ChatRecordingIntentPhase.Starting,
+            )
+            if (chatRecordingIntent.compareAndSet(previous, next)) return next
+        }
+    }
+
+    private fun claimChatRecordingIntent(): ChatRecordingIntent? {
+        val current = chatRecordingIntent.value
+        val currentBinding = current.binding
+        if (currentBinding != null) {
+            return current.takeIf {
+                it.phase == ChatRecordingIntentPhase.Starting &&
+                    currentBinding == chatActivityBinding(currentBinding.conversationId)
+            }
+        }
+        val binding = chatActivityBinding() ?: return null
+        return beginChatRecordingIntent(binding)
+    }
+
+    private fun invalidateChatRecordingIntent(): ChatRecordingIntent? {
+        while (true) {
+            val previous = chatRecordingIntent.value
+            if (previous.binding == null) return null
+            val next = ChatRecordingIntent(generation = previous.generation + 1)
+            if (chatRecordingIntent.compareAndSet(previous, next)) return previous
+        }
+    }
+
+    private fun requestChatRecorderCancellation(invalidated: ChatRecordingIntent?) {
+        if (invalidated == null) return
+        callActionScope.launch {
+            chatRecordingLifecycleMutex.withLock {
+                val current = chatRecordingIntent.value
+                if (current.binding == null && current.generation > invalidated.generation) {
+                    chatVoiceRecorder.cancel()
+                }
+            }
+        }
+    }
+
+    private fun recordingStartIsAllowed(intent: ChatRecordingIntent): Boolean {
+        val binding = intent.binding ?: return false
+        return chatRecordingIntent.value == intent &&
+            intent.phase == ChatRecordingIntentPhase.Starting &&
+            binding == chatActivityBinding(binding.conversationId) &&
+            navigation.current == NqrbDestination.ChatThread &&
+            !chatPlaybackSuspended.value &&
+            mutableAccountActionState.value == NqrbAccountActionState.Idle &&
+            calling.state.value.state !in OngoingCallStates
+    }
+
+    private fun abandonChatRecordingStart(intent: ChatRecordingIntent, nextState: NqrbChatRecordingState): Boolean {
+        val abandoned = chatRecordingIntent.compareAndSet(
+            intent,
+            ChatRecordingIntent(generation = intent.generation + 1),
+        )
+        if (abandoned) mutableChatRecordingState.value = nextState
+        return abandoned
+    }
+
+    private fun activeRecordingCanRebind(intent: ChatRecordingIntent, binding: NqrbChatActivityBinding): Boolean {
+        val previousBinding = intent.binding ?: return false
+        return chatRecordingIntent.value == intent &&
+            intent.phase == ChatRecordingIntentPhase.Recording &&
+            previousBinding.account == binding.account &&
+            previousBinding.conversationId == binding.conversationId &&
+            mutableChatRecordingState.value == NqrbChatRecordingState.Recording &&
+            foreground &&
+            navigation.current == NqrbDestination.ChatThread &&
+            !chatPlaybackSuspended.value &&
+            mutableAccountActionState.value == NqrbAccountActionState.Idle &&
+            calling.state.value.state !in OngoingCallStates &&
+            binding == chatActivityBinding(binding.conversationId)
+    }
+
+    private fun restoreChatRecordingAfterRebind(previous: ChatRecordingIntent, binding: NqrbChatActivityBinding): Boolean {
+        if (!activeRecordingCanRebind(previous, binding)) return false
+        chatActivityPublisher.startRecording(binding)
+        val rebound = previous.copy(generation = previous.generation + 1, binding = binding)
+        if (!chatRecordingIntent.compareAndSet(previous, rebound) || !activeRecordingCanRebind(rebound, binding)) {
+            chatActivityPublisher.stopRecording()
+            return false
+        }
+        return true
+    }
+
+    private fun interruptChatRecording(nextState: NqrbChatRecordingState) {
+        val invalidated = invalidateChatRecordingIntent()
+        if (invalidated == null && mutableChatRecordingState.value != NqrbChatRecordingState.Recording) return
+        chatActivityPublisher.stopRecording()
+        mutableChatRecordingState.value = nextState
+        requestChatRecorderCancellation(invalidated)
     }
 
     private fun launchChatPlayback(key: String, conversationId: String, play: suspend (Long) -> Unit) {
@@ -326,10 +473,12 @@ class NqrbAppState(
 
     private suspend fun applyChatAvailability(value: NqrbSessionAvailability) = chatBindingMutex.withLock {
         if (sessionAvailability?.availability?.value != value || appliedAvailability == value) return@withLock
-        stopChatPlayback()
-        mutableChatLocalOnly.value = value is NqrbSessionAvailability.CachedLocal
         val selected = chat.state.value.selectedConversationId
         val previousAccount = chat.state.value.account
+        val recordingBeforeRebind = chatRecordingIntent.value.takeIf { it.binding != null }
+        stopChatPlayback()
+        chatActivityPublisher.releaseAndAwait()
+        mutableChatLocalOnly.value = value is NqrbSessionAvailability.CachedLocal
         when (value) {
             NqrbSessionAvailability.Unavailable -> {
                 invalidateDirectChatEntry()
@@ -341,7 +490,19 @@ class NqrbAppState(
             is NqrbSessionAvailability.Online -> chat.bindAuthenticated(resumeNetwork = false)
         }
         if (sessionAvailability?.availability?.value != value) return@withLock
-        if (previousAccount != null && previousAccount == chat.state.value.account) chat.selectConversation(selected)
+        if (previousAccount != null && previousAccount == chat.state.value.account) {
+            chat.selectConversation(selected)
+            val rebound = chatActivityBinding(selected)
+            val recordingRestored = recordingBeforeRebind?.let { intent ->
+                rebound?.let { binding -> restoreChatRecordingAfterRebind(intent, binding) }
+            } == true
+            if (!recordingRestored) {
+                if (recordingBeforeRebind != null) interruptChatRecording(NqrbChatRecordingState.Idle)
+                bindChatActivity(selected)
+            }
+        } else if (recordingBeforeRebind != null) {
+            interruptChatRecording(NqrbChatRecordingState.Idle)
+        }
         appliedAvailability = value
     }
 
@@ -373,7 +534,8 @@ class NqrbAppState(
                 if (draft != null) callActionScope.launch { chatVoiceRecorder.discard(draft) }
                 return@onAutomaticStop
             }
-            chat.state.value.selectedConversationId?.let { publishChatRecording(it, false) }
+            invalidateChatRecordingIntent()
+            chatActivityPublisher.stopRecording()
             if (draft != null && (draft.owner != chat.state.value.account || draft.conversationId != chat.state.value.selectedConversationId)) {
                 callActionScope.launch { chatVoiceRecorder.discard(draft) }
                 return@onAutomaticStop
@@ -383,11 +545,10 @@ class NqrbAppState(
         }
         callActionScope.launch {
             calling.state.collect { snapshot ->
-                if (snapshot.state in OngoingCallStates) { invalidateChatPlayback(); chatVoicePlayer.stop() }
-                if (snapshot.state in OngoingCallStates && mutableChatRecordingState.value == NqrbChatRecordingState.Recording) {
-                    chat.state.value.selectedConversationId?.let { publishChatRecording(it, false) }
-                    chatVoiceRecorder.cancel()
-                    mutableChatRecordingState.value = NqrbChatRecordingState.CallInterrupted
+                if (snapshot.state in OngoingCallStates) {
+                    invalidateChatPlayback()
+                    interruptChatRecording(NqrbChatRecordingState.CallInterrupted)
+                    chatVoicePlayer.stop()
                 }
                 val callId = snapshot.callId?.value ?: return@collect
                 queueIncomingContactLookup(snapshot)
@@ -485,6 +646,7 @@ class NqrbAppState(
         invalidateDirectChatEntry()
         val profileInvalidation = invalidateAccountProfileRequests(hideProfile = false)
         mutableAccountActionState.value = NqrbAccountActionState.SigningOut
+        interruptChatRecording(NqrbChatRecordingState.Idle)
         val unpair = try {
             if (sessionAvailability?.availability?.value is NqrbSessionAvailability.CachedLocal)
                 PushRegistrationOutcome.Unregistered else push.deactivate()
@@ -500,13 +662,16 @@ class NqrbAppState(
             return
         }
         stopForegroundChatRefresh()
-        runCatching { calling.disconnectSignaling() }
+        runChatLifecycleCleanup { calling.disconnectSignaling() }
         invalidateChatPlayback()
-        runCatching { chat.bind(null) }
-        runCatching { chatVoiceRecorder.cancel() }
+        runChatLifecycleCleanup { chatActivityPublisher.releaseAndAwait() }
+        runChatLifecycleCleanup { chat.bind(null) }
+        runChatLifecycleCleanup { chatVoiceRecorder.cancel() }
         abandonedSubmission = true
-        mutableChatVoiceDraft.value?.takeUnless { it == submittingDraft }?.let { draft -> runCatching { chatVoiceRecorder.discard(draft) } }
-        runCatching { chatVoicePlayer.stop() }
+        mutableChatVoiceDraft.value?.takeUnless { it == submittingDraft }?.let { draft ->
+            runChatLifecycleCleanup { chatVoiceRecorder.discard(draft) }
+        }
+        runChatLifecycleCleanup { chatVoicePlayer.stop() }
         mutableChatVoiceDraft.value = null
         mutableChatRecordingState.value = NqrbChatRecordingState.Idle
         identity.logout()
@@ -534,6 +699,7 @@ class NqrbAppState(
         ) return
         val profileInvalidation = invalidateAccountProfileRequests(hideProfile = false)
         mutableAccountActionState.value = NqrbAccountActionState.Deleting
+        interruptChatRecording(NqrbChatRecordingState.Idle)
         val outcome = try {
             accountDeletion.deleteCurrentAccount()
         } catch (cancelled: CancellationException) {
@@ -570,12 +736,13 @@ class NqrbAppState(
         invalidateDirectChatEntry()
         val unsentPreview = mutableChatVoiceDraft.value
         invalidateChatPlayback()
-        chat.state.value.account?.let { runCatching { chat.deleteAccountData(it) } }
-        runCatching { calling.disconnectSignaling() }
-        runCatching { chat.bind(null) }
-        if (unsentPreview != null) runCatching { chatVoiceRecorder.discard(unsentPreview) }
-        runCatching { chatVoiceRecorder.cancel() }
-        runCatching { chatVoicePlayer.stop() }
+        chat.state.value.account?.let { runChatLifecycleCleanup { chat.deleteAccountData(it) } }
+        runChatLifecycleCleanup { calling.disconnectSignaling() }
+        runChatLifecycleCleanup { chatActivityPublisher.releaseAndAwait() }
+        runChatLifecycleCleanup { chat.bind(null) }
+        if (unsentPreview != null) runChatLifecycleCleanup { chatVoiceRecorder.discard(unsentPreview) }
+        runChatLifecycleCleanup { chatVoiceRecorder.cancel() }
+        runChatLifecycleCleanup { chatVoicePlayer.stop() }
         mutableChatVoiceDraft.value = null
         mutableChatRecordingState.value = NqrbChatRecordingState.Idle
         runCatching { push.clearLocalState() }
@@ -607,6 +774,8 @@ class NqrbAppState(
         if (!localChatAvailable()) return
         invalidateDirectChatEntry()
         navigation.push(NqrbDestination.Chats)
+        updateForegroundDirectoryRefresh()
+        refreshCallingDirectory()
         startForegroundChatRefresh(null)
         callActionScope.launch { resumeChatOnline() }
     }
@@ -624,27 +793,44 @@ class NqrbAppState(
 
     private suspend fun resumeChatOnline(force: Boolean = false, conversationId: String? = chat.state.value.selectedConversationId): Boolean {
         if (!renewChatAuthority(force)) return false
-        val ready = if (chat.state.value.account == null) chat.bindAuthenticated() else { chat.resumeOnline(); true }
+        val wasUnbound = chat.state.value.account == null
+        val mustResumeNetwork = !wasUnbound && (force || chat.state.value.retryableFailure)
+        val ready = if (wasUnbound) {
+            chat.bindAuthenticated()
+        } else {
+            if (mustResumeNetwork) chat.resumeOnline()
+            true
+        }
         if (!ready) return false
-        if (conversationId != null) chat.selectConversation(conversationId)
-        chat.flush()
-        if (conversationId == null) chat.sync() else chat.sync(conversationId)
+        if (conversationId != null) {
+            chat.selectConversation(conversationId)
+            if (navigation.current == NqrbDestination.ChatThread) bindChatActivity(conversationId)
+        }
+        if (!wasUnbound && !mustResumeNetwork && chat.state.value.account != null) {
+            chat.flush()
+            if (conversationId == null) chat.sync() else chat.sync(conversationId)
+        }
         return true
     }
 
     fun leaveChat() {
         visibleChatRead = null
+        chatActivityPublisher.release()
         cancelChatRecording()
         startForegroundChatRefresh(null)
         callActionScope.launch { chat.selectConversation(null) }
         navigation.navigateBack()
+        updateForegroundDirectoryRefresh()
     }
 
     fun openChat(conversationId: String) {
         if (!localChatAvailable()) return
         callActionScope.launch {
             chat.selectConversation(conversationId)
+            bindChatActivity(conversationId)
             navigation.push(NqrbDestination.ChatThread)
+            updateForegroundDirectoryRefresh()
+            refreshCallingDirectory()
             startForegroundChatRefresh(conversationId)
             launch { resumeChatOnline(conversationId = conversationId) }
         }
@@ -702,6 +888,7 @@ class NqrbAppState(
                     return@launch
                 }
                 chat.selectConversation(conversation.conversationId)
+                bindChatActivity(conversation.conversationId)
                 if (!isDirectChatRequestCurrent(
                         requestGeneration,
                         signedIn.session,
@@ -717,6 +904,8 @@ class NqrbAppState(
                 mutableDirectChatEntryState.value = NqrbDirectChatEntryState.Idle
                 directChatEntryJob = null
                 navigation.push(NqrbDestination.ChatThread)
+                updateForegroundDirectoryRefresh()
+                refreshCallingDirectory()
                 startForegroundChatRefresh(conversation.conversationId)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -794,7 +983,7 @@ class NqrbAppState(
         callActionScope.launch {
             try {
                 val sent = runCatching { chat.enqueueText(conversationId, text, account, replyTo) }.getOrNull()
-                if (sent != null) { onQueued(); launch { resumeChatOnline(force = true, conversationId = conversationId) } }
+                if (sent != null) { onQueued(); launch { resumeChatOnline(conversationId = conversationId) } }
                 else mutableChatRecordingState.value = NqrbChatRecordingState.StorageUnavailable
             } finally { mutableChatSubmitting.value = false }
         }
@@ -826,68 +1015,126 @@ class NqrbAppState(
     }
 
     fun setChatTyping(conversationId: String, isTyping: Boolean) {
-        callActionScope.launch { runCatching { chat.setTyping(conversationId, isTyping) } }
-    }
-
-    private fun publishChatRecording(conversationId: String, isRecording: Boolean) {
-        callActionScope.launch { runCatching { chat.setRecording(conversationId, isRecording) } }
+        val binding = chatActivityBinding(conversationId) ?: return
+        if (isTyping) chatActivityPublisher.bind(binding)
+        chatActivityPublisher.setTyping(binding, isTyping)
     }
 
     fun requestChatVoiceRecording() {
-        callActionScope.launch {
-            if (mutableChatSubmitting.value) return@launch
-            if (calling.state.value.state in OngoingCallStates || !chatVoiceRecorder.available) {
-                mutableChatRecordingState.value = if (calling.state.value.state in OngoingCallStates) NqrbChatRecordingState.ActiveCall else NqrbChatRecordingState.Unavailable
-                return@launch
+        if (mutableChatSubmitting.value || mutableAccountActionState.value != NqrbAccountActionState.Idle) return
+        if (calling.state.value.state in OngoingCallStates || !chatVoiceRecorder.available) {
+            mutableChatRecordingState.value = if (calling.state.value.state in OngoingCallStates) {
+                NqrbChatRecordingState.ActiveCall
+            } else {
+                NqrbChatRecordingState.Unavailable
             }
+            return
+        }
+        val intent = claimChatRecordingIntent() ?: return
+        mutableChatRecordingState.value = NqrbChatRecordingState.Idle
+        callActionScope.launch {
             when (permissions.state(PermissionKind.Microphone)) {
-                PermissionState.Granted -> continueToChatStorageDisclosure()
-                PermissionState.Unknown, PermissionState.Denied -> mutableChatRecordingState.value = NqrbChatRecordingState.NeedsPermission
-                PermissionState.PermanentlyDenied -> mutableChatRecordingState.value = NqrbChatRecordingState.PermissionPermanentlyDenied
-                PermissionState.Unavailable -> mutableChatRecordingState.value = NqrbChatRecordingState.Unavailable
+                PermissionState.Granted -> continueToChatStorageDisclosure(intent)
+                PermissionState.Unknown, PermissionState.Denied -> if (recordingStartIsAllowed(intent)) {
+                    mutableChatRecordingState.value = NqrbChatRecordingState.NeedsPermission
+                }
+                PermissionState.PermanentlyDenied -> abandonChatRecordingStart(
+                    intent,
+                    NqrbChatRecordingState.PermissionPermanentlyDenied,
+                )
+                PermissionState.Unavailable -> abandonChatRecordingStart(intent, NqrbChatRecordingState.Unavailable)
             }
         }
     }
 
     fun continueChatVoicePermission() {
+        val intent = chatRecordingIntent.value.takeIf {
+            it.binding != null && it.phase == ChatRecordingIntentPhase.Starting
+        } ?: return
         callActionScope.launch {
             when (permissions.requestAfterExplanation(PermissionKind.Microphone)) {
-                PermissionState.Granted -> continueToChatStorageDisclosure()
-                PermissionState.PermanentlyDenied -> mutableChatRecordingState.value = NqrbChatRecordingState.PermissionPermanentlyDenied
-                else -> mutableChatRecordingState.value = NqrbChatRecordingState.PermissionDenied
+                PermissionState.Granted -> continueToChatStorageDisclosure(intent)
+                PermissionState.PermanentlyDenied -> abandonChatRecordingStart(
+                    intent,
+                    NqrbChatRecordingState.PermissionPermanentlyDenied,
+                )
+                else -> abandonChatRecordingStart(intent, NqrbChatRecordingState.PermissionDenied)
             }
         }
     }
 
-    private suspend fun continueToChatStorageDisclosure() {
-        if (chatPreferences.boolean(ChatStorageDisclosureKey) == true) startChatRecording()
-        else mutableChatRecordingState.value = NqrbChatRecordingState.NeedsStorageDisclosure
+    private suspend fun continueToChatStorageDisclosure(intent: ChatRecordingIntent) {
+        if (!recordingStartIsAllowed(intent)) return
+        if (chatPreferences.boolean(ChatStorageDisclosureKey) == true) startChatRecording(intent)
+        else if (recordingStartIsAllowed(intent)) {
+            mutableChatRecordingState.value = NqrbChatRecordingState.NeedsStorageDisclosure
+        }
     }
 
     fun acceptChatStorageDisclosure() {
+        val intent = claimChatRecordingIntent() ?: return
         chatPreferences.putBoolean(ChatStorageDisclosureKey, true)
-        callActionScope.launch { startChatRecording() }
+        mutableChatRecordingState.value = NqrbChatRecordingState.Idle
+        callActionScope.launch { startChatRecording(intent) }
     }
 
-    private suspend fun startChatRecording() {
-        invalidateChatPlayback()
-        if (calling.state.value.state in OngoingCallStates) {
-            mutableChatRecordingState.value = NqrbChatRecordingState.ActiveCall
-            return
+    private suspend fun startChatRecording(intent: ChatRecordingIntent) {
+        val activityBinding = intent.binding ?: return
+        val account = activityBinding.account
+        val conversation = activityBinding.conversationId
+        chatRecordingLifecycleMutex.withLock {
+            if (!recordingStartIsAllowed(intent)) {
+                abandonChatRecordingStart(intent, NqrbChatRecordingState.Idle)
+                return@withLock
+            }
+            invalidateChatPlayback()
+            // A newer start can only enter after an invalidated older start has left this lock.
+            chatVoiceRecorder.cancel()
+            if (!recordingStartIsAllowed(intent)) {
+                abandonChatRecordingStart(intent, NqrbChatRecordingState.Idle)
+                return@withLock
+            }
+            mutableChatVoiceDraft.value?.takeUnless { it == submittingDraft }?.let { chatVoiceRecorder.discard(it) }
+            mutableChatVoiceDraft.value = null
+            if (!recordingStartIsAllowed(intent)) {
+                abandonChatRecordingStart(intent, NqrbChatRecordingState.Idle)
+                return@withLock
+            }
+            chatVoicePlayer.stop()
+            if (!recordingStartIsAllowed(intent)) {
+                abandonChatRecordingStart(intent, NqrbChatRecordingState.Idle)
+                return@withLock
+            }
+            val started = chatVoiceRecorder.start(account, conversation)
+            if (!recordingStartIsAllowed(intent)) {
+                if (started) chatVoiceRecorder.cancel()
+                abandonChatRecordingStart(intent, NqrbChatRecordingState.Idle)
+                return@withLock
+            }
+            if (!started) {
+                abandonChatRecordingStart(intent, NqrbChatRecordingState.Unavailable)
+                return@withLock
+            }
+
+            mutableChatRecordingState.value = NqrbChatRecordingState.Recording
+            chatActivityPublisher.startRecording(activityBinding)
+            val active = intent.copy(phase = ChatRecordingIntentPhase.Recording)
+            if (!chatRecordingIntent.compareAndSet(intent, active)) {
+                chatActivityPublisher.stopRecording()
+                chatVoiceRecorder.cancel()
+            }
         }
-        val account = chat.state.value.account ?: return
-        val conversation = chat.state.value.selectedConversationId ?: return
-        mutableChatVoiceDraft.value?.takeUnless { it == submittingDraft }?.let { chatVoiceRecorder.discard(it) }
-        mutableChatVoiceDraft.value = null
-        chatVoicePlayer.stop()
-        val started = chatVoiceRecorder.start(account, conversation)
-        mutableChatRecordingState.value = if (started) NqrbChatRecordingState.Recording else NqrbChatRecordingState.Unavailable
-        if (started) publishChatRecording(conversation, true)
     }
 
     fun finishChatRecording() {
-        if (mutableChatRecordingState.value != NqrbChatRecordingState.Recording) return
-        chat.state.value.selectedConversationId?.let { publishChatRecording(it, false) }
+        if (mutableChatRecordingState.value != NqrbChatRecordingState.Recording) {
+            if (mutableChatRecordingState.value == NqrbChatRecordingState.Idle &&
+                chatRecordingIntent.value.phase == ChatRecordingIntentPhase.Starting
+            ) cancelChatRecording()
+            return
+        }
+        invalidateChatRecordingIntent()
+        chatActivityPublisher.stopRecording()
         mutableChatRecordingState.value = NqrbChatRecordingState.Finalizing
         callActionScope.launch {
             val draft = chatVoiceRecorder.stop()
@@ -900,8 +1147,14 @@ class NqrbAppState(
     }
 
     fun finishAndSendChatRecording() {
-        if (mutableChatRecordingState.value != NqrbChatRecordingState.Recording) return
-        chat.state.value.selectedConversationId?.let { publishChatRecording(it, false) }
+        if (mutableChatRecordingState.value != NqrbChatRecordingState.Recording) {
+            if (mutableChatRecordingState.value == NqrbChatRecordingState.Idle &&
+                chatRecordingIntent.value.phase == ChatRecordingIntentPhase.Starting
+            ) cancelChatRecording()
+            return
+        }
+        invalidateChatRecordingIntent()
+        chatActivityPublisher.stopRecording()
         mutableChatRecordingState.value = NqrbChatRecordingState.Finalizing
         callActionScope.launch {
             val draft = chatVoiceRecorder.stop()
@@ -916,8 +1169,9 @@ class NqrbAppState(
 
     fun cancelChatRecording() {
         val draft = mutableChatVoiceDraft.value
-        chat.state.value.selectedConversationId?.let { publishChatRecording(it, false) }
-        val shouldStopPlayback = draft != null || mutableChatRecordingState.value in setOf(
+        val invalidated = invalidateChatRecordingIntent()
+        chatActivityPublisher.stopRecording()
+        val shouldStopPlayback = invalidated != null || draft != null || mutableChatRecordingState.value in setOf(
             NqrbChatRecordingState.Recording,
             NqrbChatRecordingState.Finalizing,
             NqrbChatRecordingState.Preview,
@@ -929,8 +1183,8 @@ class NqrbAppState(
         if (submittingDraft != null) abandonedSubmission = true
         mutableChatVoiceDraft.value = null
         mutableChatRecordingState.value = NqrbChatRecordingState.Idle
+        requestChatRecorderCancellation(invalidated)
         callActionScope.launch {
-            chatVoiceRecorder.cancel()
             if (draft != null && previewOwned) chatVoiceRecorder.discard(draft)
             if (shouldStopPlayback && chatPlaybackIntent.value.generation == playbackIntent) chatVoicePlayer.stop()
         }
@@ -989,7 +1243,7 @@ class NqrbAppState(
         callActionScope.launch {
             try {
                 if (runCatching { chat.editFailedText(id, text) }.getOrDefault(false)) {
-                    onQueued(); launch { resumeChatOnline(force = true) }
+                    onQueued(); launch { resumeChatOnline() }
                 } else mutableChatRecordingState.value = NqrbChatRecordingState.StorageUnavailable
             } finally { mutableChatSubmitting.value = false }
         }
@@ -1011,7 +1265,7 @@ class NqrbAppState(
                 if (accepted) {
                     if (mutableChatVoiceDraft.value == draft) mutableChatVoiceDraft.value = null
                     if (!abandonedSubmission) mutableChatRecordingState.value = NqrbChatRecordingState.Idle
-                    launch { resumeChatOnline(force = true, conversationId = conversationId) }
+                    launch { resumeChatOnline(conversationId = conversationId) }
                 } else if (abandonedSubmission || draft.owner != chat.state.value.account) {
                     chatVoiceRecorder.discard(draft)
                 } else mutableChatRecordingState.value = NqrbChatRecordingState.StorageUnavailable
@@ -1095,8 +1349,17 @@ class NqrbAppState(
         }
     }
 
-    fun dismissChatVoiceState() { if (mutableChatRecordingState.value != NqrbChatRecordingState.Recording)
-        mutableChatRecordingState.value = if (mutableChatVoiceDraft.value == null) NqrbChatRecordingState.Idle else NqrbChatRecordingState.Preview }
+    fun dismissChatVoiceState() {
+        if (chatRecordingIntent.value.phase == ChatRecordingIntentPhase.Starting) {
+            cancelChatRecording()
+        } else if (mutableChatRecordingState.value != NqrbChatRecordingState.Recording) {
+            mutableChatRecordingState.value = if (mutableChatVoiceDraft.value == null) {
+                NqrbChatRecordingState.Idle
+            } else {
+                NqrbChatRecordingState.Preview
+            }
+        }
+    }
 
     fun selectTopLevel(destination: NqrbDestination): Boolean {
         require(destination in TOP_LEVEL_DESTINATIONS) { "Destination is not a top-level NQRB destination." }
@@ -1193,6 +1456,8 @@ class NqrbAppState(
                 NqrbAccountProfileResult.AuthenticationRequired -> {
                     accountProfileRequestGeneration++
                     mutableAccountProfileState.value = NqrbAccountProfileState.Hidden
+                    interruptChatRecording(NqrbChatRecordingState.Idle)
+                    chatActivityPublisher.releaseAndAwait()
                     identity.logout()
                     chat.bind(null)
                     navigation.reset(NqrbDestination.SignIn)
@@ -1291,7 +1556,10 @@ class NqrbAppState(
         chatPlaybackSuspended.value = false
         foreground = true
         when (navigation.current) {
-            NqrbDestination.ChatThread -> chat.state.value.selectedConversationId?.let(::startForegroundChatRefresh)
+            NqrbDestination.ChatThread -> chat.state.value.selectedConversationId?.let {
+                bindChatActivity(it)
+                startForegroundChatRefresh(it)
+            }
             NqrbDestination.Chats -> startForegroundChatRefresh(null)
             else -> stopForegroundChatRefresh()
         }
@@ -1319,18 +1587,15 @@ class NqrbAppState(
     fun onBackground() {
         chatPlaybackSuspended.value = true
         val playbackIntent = invalidateChatPlayback()
+        interruptChatRecording(NqrbChatRecordingState.BackgroundInterrupted)
+        chatActivityPublisher.release()
         foreground = false
         stopForegroundChatRefresh()
         stopForegroundDirectoryRefresh()
         foregroundRefreshJob?.cancel()
         foregroundRefreshJob = null
         callActionScope.launch {
-            if (mutableChatRecordingState.value == NqrbChatRecordingState.Recording) {
-                chat.state.value.selectedConversationId?.let { publishChatRecording(it, false) }
-                chatVoiceRecorder.cancel()
-            }
             if (chatPlaybackIntent.value.generation == playbackIntent) chatVoicePlayer.stop()
-            if (mutableChatRecordingState.value == NqrbChatRecordingState.Recording) mutableChatRecordingState.value = NqrbChatRecordingState.BackgroundInterrupted
         }
     }
 
@@ -1795,6 +2060,8 @@ class NqrbAppState(
             NqrbDestination.Home,
             NqrbDestination.History,
             NqrbDestination.People,
+            NqrbDestination.Chats,
+            NqrbDestination.ChatThread,
         )
         private val ReviewReadyCallStates = setOf(
             CallState.Idle,

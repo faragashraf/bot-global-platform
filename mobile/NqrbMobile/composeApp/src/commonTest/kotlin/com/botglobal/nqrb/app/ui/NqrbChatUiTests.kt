@@ -2,6 +2,8 @@ package com.botglobal.nqrb.app.ui
 
 import com.botglobal.mobile.platform.chat.ChatMessage
 import com.botglobal.mobile.platform.chat.ChatConversation
+import com.botglobal.mobile.platform.chat.ChatPendingActivity
+import com.botglobal.mobile.platform.chat.PendingChatText
 import com.botglobal.mobile.platform.chat.ChatRealtimeActivity
 import com.botglobal.mobile.platform.chat.ChatRealtimeActivityIndicator
 import com.botglobal.mobile.platform.chat.ChatSnapshot
@@ -9,6 +11,28 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class NqrbChatUiTests {
+    @Test
+    fun home_excludes_locally_blocked_members_even_when_failed_refresh_retains_online_directory() {
+        val participant = com.botglobal.mobile.platform.calling.CallableParticipant(
+            "member", "Peer", com.botglobal.mobile.platform.calling.CallingParticipantAvailability.Online,
+            presenceObservedAtEpochMillis = 100_000,
+        )
+        val retained = com.botglobal.mobile.platform.calling.CallingDirectorySnapshot(
+            com.botglobal.mobile.platform.calling.CallingDirectoryStatus.Ready, listOf(participant), refreshFailed = true,
+        )
+        val contacts = com.botglobal.nqrb.app.state.NqrbContactBookSnapshot(
+            contactsState = com.botglobal.nqrb.app.state.NqrbContactBookLoadState.Ready,
+            contacts = listOf(com.botglobal.nqrb.app.data.NqrbContact("member", "Peer")),
+        )
+        assertEquals(listOf(participant), privateCallingDirectory(retained, contacts).participants)
+        val blocked = contacts.copy(blockedAccounts = listOf(com.botglobal.nqrb.app.data.NqrbBlockedAccount("member", "Peer")))
+        assertEquals(emptyList(), privateCallingDirectory(retained, blocked).participants)
+        assertEquals(NqrbPresenceState.Unavailable,
+            nqrbPresencePresentation(nqrbStrings("en"), participant, blocked = true, nowEpochMillis = 100_000).state)
+        assertEquals(true, shouldStartCallFromSwipe(81f, 80f))
+        assertEquals(false, shouldStartCallFromSwipe(-81f, 80f))
+    }
+
     @Test
     fun canonicalOutgoingTextShowsDeliveredUntilCounterpartReads() {
         val strings = nqrbChatStrings("en")
@@ -100,6 +124,21 @@ class NqrbChatUiTests {
         assertEquals("Typing…", chatRealtimeActivityLabel(ChatRealtimeActivity.Typing, nqrbChatStrings("en")))
         assertEquals("يسجل رسالة صوتية…", chatRealtimeActivityLabel(ChatRealtimeActivity.Recording, nqrbChatStrings("ar")))
         assertEquals(null, chatRealtimeActivityLabel(ChatRealtimeActivity.Idle, nqrbChatStrings("en")))
+    }
+
+    @Test
+    fun list_message_preview_remains_independent_from_presence_or_realtime_status() {
+        val strings = nqrbChatStrings("en")
+        assertEquals("hello", chatConversationPreview(textMessage(sequence = 1), null, strings))
+        assertEquals(
+            "queued text",
+            chatConversationPreview(
+                null,
+                ChatPendingActivity(text = PendingChatText("conversation", "client", "queued text")),
+                strings,
+            ),
+        )
+        assertEquals("Voice note", chatConversationPreview(textMessage(sequence = 2).copy(kind = "voice", text = null), null, strings))
     }
 
     @Test

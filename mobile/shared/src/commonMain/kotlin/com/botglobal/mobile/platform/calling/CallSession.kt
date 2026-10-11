@@ -24,8 +24,16 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.random.Random
 
 data class CallId(val value: String)
+
+/** Local opaque ownership identity. It is intentionally unrelated to server call ids. */
+data class CallOwner(val value: String) {
+    init { require(value.isNotBlank()) }
+}
+
+enum class CallCleanupResult { Succeeded, Unknown }
 
 data class CallParticipant(val membershipId: String, val displayName: String)
 
@@ -157,8 +165,16 @@ sealed interface CallPlatformAction {
     data class AvailableRoutesChanged(val routes: Set<CallAudioRoute>) : CallPlatformAction
 }
 
+/** Separate envelope keeps the legacy sealed action hierarchy source-compatible. */
+data class TargetedCallPlatformAction(
+    val owner: CallOwner,
+    val action: CallPlatformAction,
+)
+
 interface CallPlatformLifecycle {
     val actions: Flow<CallPlatformAction> get() = emptyFlow()
+    val targetedActions: Flow<TargetedCallPlatformAction> get() = emptyFlow()
+    val strictOwnerTargeting: Boolean get() = false
     val confirmsIncomingPresentation: Boolean get() = false
     suspend fun presentIncoming(callId: CallId, participant: CallParticipant) {
         start(callId, participant, CallDirection.Incoming)
@@ -168,6 +184,22 @@ interface CallPlatformLifecycle {
     suspend fun markActive()
     suspend fun requestRoute(route: CallAudioRoute): CallAudioRoute
     suspend fun end(reason: CallTerminationReason)
+
+    suspend fun presentIncoming(owner: CallOwner, callId: CallId, participant: CallParticipant) =
+        presentIncoming(callId, participant)
+    suspend fun start(owner: CallOwner, callId: CallId, participant: CallParticipant, direction: CallDirection) =
+        start(callId, participant, direction)
+    fun setRingback(owner: CallOwner, active: Boolean) = setRingback(active)
+    suspend fun markActive(owner: CallOwner) = markActive()
+    suspend fun requestRoute(owner: CallOwner, route: CallAudioRoute): CallAudioRoute = requestRoute(route)
+    suspend fun end(
+        owner: CallOwner,
+        reason: CallTerminationReason,
+        mediaCleanup: CallCleanupResult,
+    ): CallCleanupResult {
+        end(reason)
+        return CallCleanupResult.Succeeded
+    }
 }
 
 object UnavailableCallPlatformLifecycle : CallPlatformLifecycle {
@@ -186,15 +218,23 @@ class CallSessionController(
     private val nowEpochMillis: () -> Long = { 0L },
     private val logger: (String) -> Unit = {},
     private val requirePresentationForRingback: Boolean = false,
+    private val ownerFactory: () -> CallOwner = {
+        CallOwner("${Random.nextLong().toString(16)}-${Random.nextLong().toString(16)}")
+    },
 ) {
     private val operation = Mutex()
+    private val mediaOperation = Mutex()
     private val mutableState = MutableStateFlow(CallSessionSnapshot())
     private val presentedIncomingCallId = MutableStateFlow<CallId?>(null)
     private var durationJob: Job? = null
     private val usage = CallNetworkUsageAccumulator()
     private var transitionGeneration = 0L
+    private var currentOwner: CallOwner? = null
+    private var mediaOwner: CallOwner? = null
     private var voiceGeneration: Long? = null
     private var failedCleanupJob: Job? = null
+    private var failedCleanupOwner: CallOwner? = null
+    private var platformCleanupOwner: CallOwner? = null
     private var unreachedCallTimeoutJob: Job? = null
     private var receiptInFlight: CallId? = null
     private var confirmedPresentation: CallId? = null
@@ -202,20 +242,15 @@ class CallSessionController(
 
     init {
         scope.launch { voice.snapshot.collect { snapshot -> operation.withLock { onVoiceChangedLocked(snapshot) } } }
-        scope.launch {
+        if (!platform.strictOwnerTargeting) scope.launch {
             platform.actions.collect { action ->
-                logger("call platform action=${action::class.simpleName}")
-                when (action) {
-                    CallPlatformAction.Answer -> acceptIncoming()
-                    CallPlatformAction.Reject -> rejectIncoming()
-                    CallPlatformAction.End -> end(CallTerminationReason.Local)
-                    is CallPlatformAction.RouteChanged -> if (mutableState.value.state in ActiveStates) {
-                        updateMedia(route = action.route)
-                    }
-                    is CallPlatformAction.AvailableRoutesChanged -> if (mutableState.value.state in ActiveStates) {
-                        updateMedia(availableRoutes = action.routes)
-                    }
-                }
+                val owner = operation.withLock { currentOwner } ?: return@collect
+                handlePlatformAction(owner, action)
+            }
+        }
+        scope.launch {
+            platform.targetedActions.collect { targeted ->
+                handlePlatformAction(targeted.owner, targeted.action)
             }
         }
         scope.launch {
@@ -223,14 +258,35 @@ class CallSessionController(
                 when (event) {
                     CallSignalingEvent.Interrupted -> signalingInterrupted()
                     CallSignalingEvent.Recovered -> signalingRecovered()
-                    is CallSignalingEvent.RemoteEnded -> if (event.callId == state.value.callId) {
-                        end(CallTerminationReason.Remote)
-                    }
+                    is CallSignalingEvent.RemoteEnded -> terminalFromRemote(
+                        event.callId,
+                        CallState.Ended,
+                        CallTerminationReason.Remote,
+                    )
                     is CallSignalingEvent.Cancelled -> terminalFromRemote(event.callId, CallState.Cancelled, CallTerminationReason.Cancelled)
                     is CallSignalingEvent.Rejected -> terminalFromRemote(event.callId, CallState.Rejected, CallTerminationReason.Rejected)
                     is CallSignalingEvent.Expired -> terminalFromRemote(event.callId, CallState.Expired, CallTerminationReason.Expired)
                     is CallSignalingEvent.DeliveryUpdated -> mergeDelivery(event.status)
                     is CallSignalingEvent.IncomingOffered -> onIncomingOffered(event)
+                }
+            }
+        }
+    }
+
+    private suspend fun handlePlatformAction(owner: CallOwner, action: CallPlatformAction) {
+        logger("call platform action=${action::class.simpleName}")
+        when (action) {
+            CallPlatformAction.Answer -> acceptIncoming(owner)
+            CallPlatformAction.Reject -> rejectIncoming(owner)
+            CallPlatformAction.End -> end(owner, CallTerminationReason.Local)
+            is CallPlatformAction.RouteChanged -> operation.withLock {
+                if (currentOwner == owner && mutableState.value.state in ActiveStates) {
+                    updateMedia(route = action.route)
+                }
+            }
+            is CallPlatformAction.AvailableRoutesChanged -> operation.withLock {
+                if (currentOwner == owner && mutableState.value.state in ActiveStates) {
+                    updateMedia(availableRoutes = action.routes)
                 }
             }
         }
@@ -265,10 +321,18 @@ class CallSessionController(
     }
 
     suspend fun start(request: OutgoingCallRequest): StartCallResult {
+        val owner = ownerFactory()
+        val baselineGeneration = operation.withLock { transitionGeneration }
         failedCleanupJob?.join()
+        if (operation.withLock { platformCleanupOwner != null }) return StartCallResult.ActiveCallExists
+        if (operation.withLock { transitionGeneration != baselineGeneration }) {
+            return StartCallResult.Failed("call_start_cancelled")
+        }
+        if (mediaOperation.withLock { mediaOwner != null }) return StartCallResult.ActiveCallExists
         val attempt = operation.withLock {
             if (mutableState.value.state in ActiveStates) return StartCallResult.ActiveCallExists
             transitionGeneration += 1
+            currentOwner = owner
             voiceGeneration = Long.MIN_VALUE
             usage.reset()
             mutableState.value = CallSessionSnapshot(
@@ -311,36 +375,44 @@ class CallSessionController(
                 return StartCallResult.Failed("call_start_cancelled")
             }
 
-            platform.start(started.callId, started.participant, CallDirection.Outgoing)
-            if (!owns(attempt, started.callId)) {
-                withContext(NonCancellable) { cleanupDetachedStart(started.callId, CallTerminationReason.Cancelled) }
+            if (!owns(owner, attempt, started.callId)) {
+                withContext(NonCancellable) {
+                    runCatching { signaling.end(started.callId, CallTerminationReason.Cancelled) }
+                }
                 return StartCallResult.Failed("call_start_cancelled")
             }
-            voice.join(started.callId.value)
+            platform.start(owner, started.callId, started.participant, CallDirection.Outgoing)
+            if (!owns(owner, attempt, started.callId)) {
+                withContext(NonCancellable) { cleanupDetachedStart(owner, started.callId, CallTerminationReason.Cancelled) }
+                return StartCallResult.Failed("call_start_cancelled")
+            }
+            if (!joinMedia(owner, attempt, started.callId, started.callId.value)) {
+                error("call_media_owner_unavailable")
+            }
             operation.withLock {
-                if (attempt == transitionGeneration && mutableState.value.callId == started.callId) {
+                if (currentOwner == owner && attempt == transitionGeneration && mutableState.value.callId == started.callId) {
                     voiceGeneration = voice.snapshot.value.generation
                 }
             }
-            if (!owns(attempt, started.callId)) {
-                withContext(NonCancellable) { cleanupDetachedStart(started.callId, CallTerminationReason.Cancelled) }
+            if (!owns(owner, attempt, started.callId)) {
+                withContext(NonCancellable) { cleanupDetachedStart(owner, started.callId, CallTerminationReason.Cancelled) }
                 return StartCallResult.Failed("call_start_cancelled")
             }
-            if (requirePresentationForRingback) scheduleUnreachedCallTimeout(started.callId, attempt)
+            if (requirePresentationForRingback) scheduleUnreachedCallTimeout(owner, started.callId, attempt)
             // Delivery status is an additive protocol. An older server or a
             // transient query failure must not tear down an otherwise valid call.
             runCatching { signaling.deliveryStatus(started.callId) }.getOrNull()?.let { mergeDelivery(it) }
             logger("call state=connecting")
-            return if (owns(attempt, started.callId)) StartCallResult.Started(started.callId)
+            return if (owns(owner, attempt, started.callId)) StartCallResult.Started(started.callId)
             else StartCallResult.Failed("call_start_cancelled")
         } catch (cancelled: CancellationException) {
             withContext(NonCancellable) {
                 val callId = startedCallId ?: runCatching { startResult.await().callId }.getOrNull()
                 callId?.let { runCatching { signaling.end(it, CallTerminationReason.Cancelled) } }
-                runCatching { voice.leave() }
-                runCatching { platform.end(CallTerminationReason.Cancelled) }
+                val mediaCleanup = leaveMedia(owner)
+                endPlatform(owner, CallTerminationReason.Cancelled, mediaCleanup)
                 operation.withLock {
-                    if (attempt == transitionGeneration) {
+                    if (currentOwner == owner && attempt == transitionGeneration) {
                         transitionGeneration += 1
                         mutableState.value = mutableState.value.copy(
                             state = CallState.Cancelled,
@@ -357,10 +429,10 @@ class CallSessionController(
             withContext(NonCancellable) {
                 val callId = startedCallId ?: runCatching { startResult.await().callId }.getOrNull()
                 callId?.let { runCatching { signaling.end(it, CallTerminationReason.Failed) } }
-                runCatching { voice.leave() }
-                runCatching { platform.end(CallTerminationReason.Failed) }
+                val mediaCleanup = leaveMedia(owner)
+                endPlatform(owner, CallTerminationReason.Failed, mediaCleanup)
                 operation.withLock {
-                    if (attempt == transitionGeneration) {
+                    if (currentOwner == owner && attempt == transitionGeneration) {
                         transitionGeneration += 1
                         mutableState.value = mutableState.value.copy(
                             state = CallState.Failed,
@@ -377,18 +449,53 @@ class CallSessionController(
         }
     }
 
-    private suspend fun owns(attempt: Long, callId: CallId): Boolean = operation.withLock {
-        attempt == transitionGeneration && mutableState.value.callId == callId &&
+    private suspend fun owns(owner: CallOwner, attempt: Long, callId: CallId): Boolean = operation.withLock {
+        currentOwner == owner && attempt == transitionGeneration && mutableState.value.callId == callId &&
             mutableState.value.state in ActiveStates
     }
 
-    private suspend fun cleanupDetachedStart(callId: CallId, reason: CallTerminationReason) {
-        runCatching { voice.leave() }
+    private suspend fun joinMedia(owner: CallOwner, generation: Long, callId: CallId, roomId: String): Boolean = mediaOperation.withLock {
+        if (mediaOwner != null && mediaOwner != owner) return@withLock false
+        if (!owns(owner, generation, callId)) return@withLock false
+        mediaOwner = owner // A thrown/cancelled join is an unresolved obligation for this owner.
+        voice.join(roomId)
+        owns(owner, generation, callId)
+    }
+
+    private suspend fun leaveMedia(
+        owner: CallOwner,
+        cleanupIdleOwner: Boolean = false,
+    ): CallCleanupResult = withContext(NonCancellable) {
+        mediaOperation.withLock {
+            val activeOwner = mediaOwner
+            if (activeOwner != null && activeOwner != owner) return@withLock CallCleanupResult.Succeeded
+            if (activeOwner == null && (!cleanupIdleOwner || operation.withLock { currentOwner != owner })) {
+                return@withLock CallCleanupResult.Succeeded
+            }
+            try {
+                voice.leave()
+                if (mediaOwner == owner) mediaOwner = null
+                CallCleanupResult.Succeeded
+            } catch (_: Throwable) {
+                CallCleanupResult.Unknown
+            }
+        }
+    }
+
+    private suspend fun interruptMedia(owner: CallOwner, recovered: Boolean): Boolean = mediaOperation.withLock {
+        if (mediaOwner != owner || operation.withLock { currentOwner != owner }) return@withLock false
+        if (recovered) voice.signalingRecovered() else voice.signalingInterrupted()
+        mediaOwner == owner && operation.withLock { currentOwner == owner }
+    }
+
+    private suspend fun cleanupDetachedStart(owner: CallOwner, callId: CallId, reason: CallTerminationReason) {
+        val mediaCleanup = leaveMedia(owner)
         runCatching { signaling.end(callId, reason) }
-        runCatching { platform.end(reason) }
+        endPlatform(owner, reason, mediaCleanup)
     }
 
     private data class IncomingPlan(
+        val owner: CallOwner,
         val snapshot: CallSessionSnapshot,
         val callId: CallId,
         val participant: CallParticipant,
@@ -396,12 +503,14 @@ class CallSessionController(
     )
 
     private data class TerminalPlan(
+        val owner: CallOwner,
         val snapshot: CallSessionSnapshot,
         val callId: CallId?,
         val generation: Long,
     )
 
     private data class FailurePlan(
+        val owner: CallOwner,
         val callId: CallId?,
         val generation: Long,
         val voiceGeneration: Long,
@@ -409,32 +518,47 @@ class CallSessionController(
     )
 
     suspend fun acceptIncoming(): StartCallResult {
+        val owner = operation.withLock { currentOwner }
+            ?: return StartCallResult.Failed("call_offer_unavailable")
+        return acceptIncoming(owner)
+    }
+
+    suspend fun acceptIncoming(owner: CallOwner): StartCallResult {
         val plan = operation.withLock {
             val current = mutableState.value
             val callId = current.callId
             val participant = current.participant
-            if (current.direction != CallDirection.Incoming || current.state != CallState.Ringing ||
+            if (currentOwner != owner || current.direction != CallDirection.Incoming || current.state != CallState.Ringing ||
                 callId == null || participant == null) return StartCallResult.Failed("call_offer_unavailable")
             mutableState.value = current.copy(state = CallState.Answering)
             logger("call state=answering")
-            IncomingPlan(current, callId, participant, transitionGeneration)
+            IncomingPlan(owner, current, callId, participant, transitionGeneration)
         }
         return try {
             signaling.answer(plan.callId)
-            if (!owns(plan.generation, plan.callId)) return StartCallResult.Failed("call_accept_cancelled")
-            platform.start(plan.callId, plan.participant, CallDirection.Incoming)
+            if (!owns(plan.owner, plan.generation, plan.callId)) {
+                withContext(NonCancellable) { cleanupDetachedStart(plan.owner, plan.callId, CallTerminationReason.Cancelled) }
+                return StartCallResult.Failed("call_accept_cancelled")
+            }
+            platform.start(plan.owner, plan.callId, plan.participant, CallDirection.Incoming)
             val connecting = operation.withLock {
-                if (plan.generation != transitionGeneration || mutableState.value.callId != plan.callId ||
+                if (currentOwner != plan.owner || plan.generation != transitionGeneration || mutableState.value.callId != plan.callId ||
                     mutableState.value.state != CallState.Answering) false
                 else {
                     mutableState.value = mutableState.value.copy(state = CallState.Connecting)
                     true
                 }
             }
-            if (!connecting) return StartCallResult.Failed("call_accept_cancelled")
-            voice.join(plan.callId.value)
+            if (!connecting) {
+                withContext(NonCancellable) { cleanupDetachedStart(plan.owner, plan.callId, CallTerminationReason.Cancelled) }
+                return StartCallResult.Failed("call_accept_cancelled")
+            }
+            if (!joinMedia(plan.owner, plan.generation, plan.callId, plan.callId.value)) {
+                withContext(NonCancellable) { cleanupDetachedStart(plan.owner, plan.callId, CallTerminationReason.Cancelled) }
+                return StartCallResult.Failed("call_accept_cancelled")
+            }
             operation.withLock {
-                if (plan.generation == transitionGeneration && mutableState.value.callId == plan.callId) {
+                if (currentOwner == plan.owner && plan.generation == transitionGeneration && mutableState.value.callId == plan.callId) {
                     voiceGeneration = voice.snapshot.value.generation
                 }
             }
@@ -442,10 +566,10 @@ class CallSessionController(
         } catch (cancelled: CancellationException) {
             withContext(NonCancellable) {
                 runCatching { signaling.end(plan.callId, CallTerminationReason.Cancelled) }
-                runCatching { voice.leave() }
-                runCatching { platform.end(CallTerminationReason.Cancelled) }
+                val mediaCleanup = leaveMedia(plan.owner)
+                endPlatform(plan.owner, CallTerminationReason.Cancelled, mediaCleanup)
                 operation.withLock {
-                    if (plan.generation == transitionGeneration && mutableState.value.callId == plan.callId) {
+                    if (currentOwner == plan.owner && plan.generation == transitionGeneration && mutableState.value.callId == plan.callId) {
                         transitionGeneration += 1
                         mutableState.value = plan.snapshot.copy(
                             state = CallState.Cancelled,
@@ -460,10 +584,10 @@ class CallSessionController(
             throw cancelled
         } catch (error: Throwable) {
             runCatching { signaling.end(plan.callId, CallTerminationReason.Failed) }
-            runCatching { voice.leave() }
-            runCatching { platform.end(CallTerminationReason.Failed) }
+            val mediaCleanup = leaveMedia(plan.owner)
+            endPlatform(plan.owner, CallTerminationReason.Failed, mediaCleanup)
             operation.withLock {
-                if (plan.generation == transitionGeneration && mutableState.value.callId == plan.callId) {
+                if (currentOwner == plan.owner && plan.generation == transitionGeneration && mutableState.value.callId == plan.callId) {
                     transitionGeneration += 1
                     mutableState.value = plan.snapshot.copy(
                         state = CallState.Failed,
@@ -479,18 +603,24 @@ class CallSessionController(
     }
 
     suspend fun rejectIncoming() {
+        val owner = operation.withLock { currentOwner } ?: return
+        rejectIncoming(owner)
+    }
+
+    suspend fun rejectIncoming(owner: CallOwner) {
         val plan = operation.withLock {
             val current = mutableState.value
             val callId = current.callId ?: return
-            if (current.direction != CallDirection.Incoming || current.state != CallState.Ringing) return
+            if (currentOwner != owner || current.direction != CallDirection.Incoming || current.state != CallState.Ringing) return
             transitionGeneration += 1
             mutableState.value = current.copy(state = CallState.Ending)
-            TerminalPlan(current, callId, transitionGeneration)
+            TerminalPlan(owner, current, callId, transitionGeneration)
         }
         runCatching { signaling.reject(plan.callId!!) }
-        runCatching { platform.end(CallTerminationReason.Rejected) }
+        val mediaCleanup = leaveMedia(plan.owner)
+        endPlatform(plan.owner, CallTerminationReason.Rejected, mediaCleanup)
         operation.withLock {
-            if (transitionGeneration == plan.generation && mutableState.value.callId == plan.callId) {
+            if (currentOwner == plan.owner && transitionGeneration == plan.generation && mutableState.value.callId == plan.callId) {
                 mutableState.value = plan.snapshot.copy(
                     state = CallState.Rejected,
                     terminationReason = CallTerminationReason.Rejected,
@@ -504,65 +634,86 @@ class CallSessionController(
     suspend fun setMuted(muted: Boolean) {
         val plan = operation.withLock {
             val current = mutableState.value
-            if (current.state !in ActiveStates || current.callId == null) return
-            current.callId to transitionGeneration
+            val owner = currentOwner
+            if (owner == null || current.state !in ActiveStates || current.callId == null) return
+            Triple(owner, current.callId, transitionGeneration)
         }
-        voice.setMuted(muted)
+        mediaOperation.withLock {
+            if (mediaOwner != plan.first) return@withLock
+            voice.setMuted(muted)
+        }
         operation.withLock {
-            if (mutableState.value.callId == plan.first && transitionGeneration == plan.second) updateMedia(muted = muted)
+            if (currentOwner == plan.first && mutableState.value.callId == plan.second && transitionGeneration == plan.third) {
+                updateMedia(muted = muted)
+            }
         }
         logger("call muted=$muted")
     }
 
     suspend fun requestRoute(route: CallAudioRoute) {
+        val owner = operation.withLock { currentOwner } ?: return
+        requestRoute(owner, route)
+    }
+
+    suspend fun requestRoute(owner: CallOwner, route: CallAudioRoute) {
         val plan = operation.withLock {
             val current = mutableState.value
-            if (current.state !in ActiveStates || current.callId == null) return
+            if (currentOwner != owner || current.state !in ActiveStates || current.callId == null) return
             current.callId to transitionGeneration
         }
-        val applied = platform.requestRoute(route)
+        val applied = platform.requestRoute(owner, route)
         operation.withLock {
-            if (mutableState.value.callId == plan.first && transitionGeneration == plan.second) updateMedia(route = applied)
+            if (currentOwner == owner && mutableState.value.callId == plan.first && transitionGeneration == plan.second) {
+                updateMedia(route = applied)
+            }
         }
         logger("call route=${applied.name.lowercase()}")
     }
 
     suspend fun signalingInterrupted() {
-        operation.withLock {
+        val plan = operation.withLock {
             val current = mutableState.value
-            if (current.state !in ActiveStates || current.callId == null) return
+            val owner = currentOwner
+            if (owner == null || current.state !in ActiveStates || current.callId == null) return
             mutableState.value = current.copy(state = CallState.Reconnecting)
+            owner to transitionGeneration
         }
-        voice.signalingInterrupted()
+        interruptMedia(plan.first, recovered = false)
     }
 
     suspend fun signalingRecovered() {
         val plan = operation.withLock {
             val current = mutableState.value
-            if (current.state != CallState.Reconnecting || current.callId == null) return
-            current.callId to transitionGeneration
+            val owner = currentOwner
+            if (owner == null || current.state != CallState.Reconnecting || current.callId == null) return
+            Triple(owner, current.callId, transitionGeneration)
         }
-        voice.signalingRecovered()
-        if (!owns(plan.second, plan.first)) return
-        runCatching { signaling.deliveryStatus(plan.first) }.getOrNull()?.let { mergeDelivery(it) }
+        if (!interruptMedia(plan.first, recovered = true)) return
+        if (!owns(plan.first, plan.third, plan.second)) return
+        runCatching { signaling.deliveryStatus(plan.second) }.getOrNull()?.let { mergeDelivery(it) }
     }
 
     suspend fun end(reason: CallTerminationReason = CallTerminationReason.Local) {
+        val owner = operation.withLock { currentOwner } ?: return
+        end(owner, reason)
+    }
+
+    suspend fun end(owner: CallOwner, reason: CallTerminationReason = CallTerminationReason.Local) {
         val plan = operation.withLock {
             val current = mutableState.value
-            if (current.state !in ActiveStates) return
+            if (currentOwner != owner || current.state !in ActiveStates) return
             transitionGeneration += 1
             cancelUnreachedCallTimeout()
             mutableState.value = current.copy(state = CallState.Ending)
-            TerminalPlan(current, current.callId, transitionGeneration)
+            TerminalPlan(owner, current, current.callId, transitionGeneration)
         }
-        runCatching { voice.leave() }
+        val mediaCleanup = leaveMedia(plan.owner)
         if (reason != CallTerminationReason.Remote) {
             plan.callId?.let { callId -> runCatching { signaling.end(callId, reason) } }
         }
-        runCatching { platform.end(reason) }
+        endPlatform(plan.owner, reason, mediaCleanup)
         operation.withLock {
-            if (transitionGeneration != plan.generation || mutableState.value.callId != plan.callId) return@withLock
+            if (currentOwner != plan.owner || transitionGeneration != plan.generation || mutableState.value.callId != plan.callId) return@withLock
             durationJob?.cancel()
             durationJob = null
             voiceGeneration = null
@@ -578,6 +729,7 @@ class CallSessionController(
 
     private fun onVoiceChangedLocked(voice: VoiceRoomSnapshot) {
         val current = mutableState.value
+        val owner = currentOwner ?: return
         if (current.state !in ActiveStates) return
         if (voiceGeneration?.let { it != voice.generation } == true) return
         val next = when (voice.state) {
@@ -596,7 +748,7 @@ class CallSessionController(
             VoiceRoomState.Failed, VoiceRoomState.Unavailable -> CallState.Failed
         }
         if (next != current.state) {
-            platform.setRingback(
+            platform.setRingback(owner,
                 current.direction == CallDirection.Outgoing && next == CallState.Ringing &&
                     (!requirePresentationForRingback || current.delivery.permitsWaitingRingback()),
             )
@@ -632,7 +784,7 @@ class CallSessionController(
                     delay(1_000)
                     val keepRunning = operation.withLock {
                         val snapshot = mutableState.value
-                        if (transitionGeneration != activeGeneration || snapshot.callId != activeCallId ||
+                        if (currentOwner != owner || transitionGeneration != activeGeneration || snapshot.callId != activeCallId ||
                             snapshot.state != CallState.Active) return@withLock false
                         val activeSince = snapshot.activeSinceEpochMillis ?: return@withLock false
                         mutableState.value = snapshot.copy(
@@ -644,13 +796,14 @@ class CallSessionController(
                 }
             }
             scope.launch {
-                if (activeCallId != null && owns(activeGeneration, activeCallId)) platform.markActive()
+                if (activeCallId != null && owns(owner, activeGeneration, activeCallId)) platform.markActive(owner)
             }
         }
         if (next == CallState.Failed && current.state != CallState.Failed) {
-            val failed = FailurePlan(current.callId, transitionGeneration, voice.generation, mutableState.value)
+            val failed = FailurePlan(owner, current.callId, transitionGeneration, voice.generation, mutableState.value)
             val cleanup = scope.launch(start = CoroutineStart.LAZY) { releaseFailedCall(failed) }
             failedCleanupJob = cleanup
+            failedCleanupOwner = owner
             cleanup.start()
         }
     }
@@ -658,11 +811,9 @@ class CallSessionController(
     private suspend fun releaseFailedCall(failed: FailurePlan) {
         try {
             if (!matchesFailure(failed)) return
-            runCatching { voice.leave() }
-            if (!matchesFailure(failed)) return
+            val mediaCleanup = leaveMedia(failed.owner)
             failed.callId?.let { callId -> runCatching { signaling.end(callId, CallTerminationReason.Failed) } }
-            if (!matchesFailure(failed)) return
-            runCatching { platform.end(CallTerminationReason.Failed) }
+            endPlatform(failed.owner, CallTerminationReason.Failed, mediaCleanup)
             operation.withLock {
                 if (!matchesFailureLocked(failed)) return@withLock
                 durationJob?.cancel()
@@ -674,25 +825,32 @@ class CallSessionController(
                 )
             }
         } finally {
-            operation.withLock { failedCleanupJob = null }
+            operation.withLock {
+                if (failedCleanupOwner == failed.owner) {
+                    failedCleanupJob = null
+                    failedCleanupOwner = null
+                }
+            }
         }
     }
 
     private suspend fun matchesFailure(failed: FailurePlan): Boolean = operation.withLock { matchesFailureLocked(failed) }
 
     private fun matchesFailureLocked(failed: FailurePlan): Boolean =
-        transitionGeneration == failed.generation && voiceGeneration == failed.voiceGeneration &&
+        currentOwner == failed.owner && transitionGeneration == failed.generation && voiceGeneration == failed.voiceGeneration &&
             mutableState.value.callId == failed.callId && mutableState.value.state == CallState.Failed
 
     private suspend fun onIncomingOffered(event: CallSignalingEvent.IncomingOffered) {
+        val offeredOwner = ownerFactory()
         val plan = operation.withLock {
             val current = mutableState.value
             if (current.callId == event.callId) {
                 logger("duplicate incoming call ignored")
                 return
             }
-            if (current.state in ActiveStates) return@withLock null
+            if (current.state in ActiveStates || platformCleanupOwner != null) return@withLock null
             transitionGeneration += 1
+            currentOwner = offeredOwner
             mutableState.value = CallSessionSnapshot(
                 callId = event.callId,
                 applicationContext = event.applicationContext,
@@ -704,17 +862,17 @@ class CallSessionController(
             receiptInFlight = null
             confirmedPresentation = null
             usage.reset()
-            event.callId to transitionGeneration
+            Triple(offeredOwner, event.callId, transitionGeneration)
         }
         if (plan == null) {
             runCatching { signaling.end(event.callId, CallTerminationReason.Busy) }
             return
         }
         try {
-            platform.presentIncoming(event.callId, event.caller)
+            platform.presentIncoming(plan.first, event.callId, event.caller)
             var presented = false
             operation.withLock {
-                if (transitionGeneration == plan.second && mutableState.value.callId == plan.first &&
+                if (currentOwner == plan.first && transitionGeneration == plan.third && mutableState.value.callId == plan.second &&
                     mutableState.value.state in setOf(CallState.Ringing, CallState.Answering, CallState.Connecting)) {
                     presentedIncomingCallId.value = event.callId
                     presented = true
@@ -726,10 +884,10 @@ class CallSessionController(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            runCatching { voice.leave() }
-            runCatching { platform.end(CallTerminationReason.Failed) }
+            val mediaCleanup = leaveMedia(plan.first)
+            endPlatform(plan.first, CallTerminationReason.Failed, mediaCleanup)
             operation.withLock {
-                if (transitionGeneration == plan.second && mutableState.value.callId == plan.first) {
+                if (currentOwner == plan.first && transitionGeneration == plan.third && mutableState.value.callId == plan.second) {
                     mutableState.value = mutableState.value.copy(
                         state = CallState.Failed,
                         terminationReason = CallTerminationReason.Failed,
@@ -743,18 +901,19 @@ class CallSessionController(
     }
 
     suspend fun confirmIncomingPresented(callId: CallId) {
-        val generation = operation.withLock {
+        val plan = operation.withLock {
             val current = mutableState.value
+            val owner = currentOwner ?: return
             if (current.callId != callId || current.direction != CallDirection.Incoming ||
                 current.state !in setOf(CallState.Ringing, CallState.Answering, CallState.Connecting) ||
                 confirmedPresentation == callId || receiptInFlight == callId) return
             receiptInFlight = callId
-            transitionGeneration
+            owner to transitionGeneration
         }
         try {
             signaling.confirmIncomingReceipt(callId)
             operation.withLock {
-                if (transitionGeneration == generation && mutableState.value.callId == callId) {
+                if (currentOwner == plan.first && transitionGeneration == plan.second && mutableState.value.callId == callId) {
                     confirmedPresentation = callId
                 }
                 if (receiptInFlight == callId) receiptInFlight = null
@@ -769,7 +928,7 @@ class CallSessionController(
     }
 
     suspend fun clearForAccountChange() {
-        val (current, cleanup) = operation.withLock {
+        val (owner, current, cleanup) = operation.withLock {
             transitionGeneration += 1
             cancelUnreachedCallTimeout()
             val snapshot = mutableState.value
@@ -779,26 +938,35 @@ class CallSessionController(
             receiptInFlight = null
             confirmedPresentation = null
             presentedIncomingCallId.value = null
+            val owned = currentOwner
+            currentOwner = null
             mutableState.value = CallSessionSnapshot()
-            snapshot to failedCleanupJob
+            Triple(owned, snapshot, failedCleanupJob)
         }
         cleanup?.cancelAndJoin()
-        operation.withLock { if (failedCleanupJob === cleanup) failedCleanupJob = null }
-        runCatching { voice.leave() }
+        operation.withLock {
+            if (failedCleanupJob === cleanup) {
+                failedCleanupJob = null
+                failedCleanupOwner = null
+            }
+        }
+        val mediaCleanup = owner?.let { leaveMedia(it) } ?: CallCleanupResult.Succeeded
         current.callId?.let { runCatching { signaling.end(it, CallTerminationReason.Cancelled) } }
-        runCatching { platform.end(CallTerminationReason.Cancelled) }
+        owner?.let { endPlatform(it, CallTerminationReason.Cancelled, mediaCleanup) }
     }
 
     suspend fun dismissTerminal(): Unit = operation.withLock {
         if (mutableState.value.state in ActiveStates) return
         transitionGeneration += 1
         cancelUnreachedCallTimeout()
+        currentOwner = null
         mutableState.value = CallSessionSnapshot()
     }
 
     private suspend fun mergeDelivery(status: CallDeliveryStatus) {
-        val cleanupReason = operation.withLock {
+        val cleanupPlan = operation.withLock {
             val current = mutableState.value
+            val owner = currentOwner ?: return
             if (current.callId != status.callId || status.revision <= (current.delivery?.revision ?: -1)) return
             if (status.state in setOf(CallDeliveryState.Presented, CallDeliveryState.Answered) ||
                 status.wasPresented || status.terminal) {
@@ -817,7 +985,7 @@ class CallSessionController(
                 }
                 mutableState.value = current.copy(delivery = status, state = nextState)
                 if (current.direction == CallDirection.Outgoing && nextState == CallState.Ringing) {
-                    platform.setRingback(
+                    platform.setRingback(owner,
                         status.state != CallDeliveryState.Answered &&
                             (!requirePresentationForRingback || status.permitsWaitingRingback()),
                     )
@@ -829,7 +997,7 @@ class CallSessionController(
             durationJob?.cancel()
             durationJob = null
             voiceGeneration = null
-            platform.setRingback(false)
+            platform.setRingback(owner, false)
             mutableState.value = current.copy(
                 state = terminalState,
                 terminationReason = reason,
@@ -837,19 +1005,19 @@ class CallSessionController(
                 networkUsage = usage.finish(nowEpochMillis()),
                 delivery = status,
             )
-            reason
+            owner to reason
         }
-        runCatching { voice.leave() }
-        runCatching { platform.end(cleanupReason) }
+        val mediaCleanup = leaveMedia(cleanupPlan.first)
+        endPlatform(cleanupPlan.first, cleanupPlan.second, mediaCleanup)
     }
 
-    private fun scheduleUnreachedCallTimeout(callId: CallId, generation: Long) {
+    private fun scheduleUnreachedCallTimeout(owner: CallOwner, callId: CallId, generation: Long) {
         cancelUnreachedCallTimeout()
         unreachedCallTimeoutJob = scope.launch {
             delay(UnreachedCallTimeoutMillis)
             val shouldEnd = operation.withLock {
                 val current = mutableState.value
-                transitionGeneration == generation &&
+                currentOwner == owner && transitionGeneration == generation &&
                     current.callId == callId &&
                     current.direction == CallDirection.Outgoing &&
                     current.state in setOf(CallState.Connecting, CallState.Ringing) &&
@@ -857,7 +1025,7 @@ class CallSessionController(
                     current.delivery?.wasPresented != true &&
                     current.delivery?.state !in setOf(CallDeliveryState.Presented, CallDeliveryState.Answered)
             }
-            if (shouldEnd) end(CallTerminationReason.Missed)
+            if (shouldEnd) end(owner, CallTerminationReason.Missed)
         }
     }
 
@@ -885,16 +1053,17 @@ class CallSessionController(
     private suspend fun terminalFromRemote(callId: CallId, state: CallState, reason: CallTerminationReason) {
         val plan = operation.withLock {
             val current = mutableState.value
+            val owner = currentOwner ?: return
             if (current.callId != callId || current.state !in ActiveStates) return
             transitionGeneration += 1
             cancelUnreachedCallTimeout()
             mutableState.value = current.copy(state = CallState.Ending)
-            TerminalPlan(current, callId, transitionGeneration)
+            TerminalPlan(owner, current, callId, transitionGeneration)
         }
-        runCatching { voice.leave() }
-        runCatching { platform.end(reason) }
+        val mediaCleanup = leaveMedia(plan.owner, cleanupIdleOwner = true)
+        endPlatform(plan.owner, reason, mediaCleanup)
         operation.withLock {
-            if (transitionGeneration != plan.generation || mutableState.value.callId != plan.callId) return@withLock
+            if (currentOwner != plan.owner || transitionGeneration != plan.generation || mutableState.value.callId != plan.callId) return@withLock
             durationJob?.cancel()
             durationJob = null
             voiceGeneration = null
@@ -913,6 +1082,26 @@ class CallSessionController(
         availableRoutes: Set<CallAudioRoute> = mutableState.value.media.availableRoutes,
     ) {
         mutableState.value = mutableState.value.copy(media = CallMediaState(muted, route, availableRoutes))
+    }
+
+    private suspend fun endPlatform(
+        owner: CallOwner,
+        reason: CallTerminationReason,
+        mediaCleanup: CallCleanupResult,
+    ): CallCleanupResult {
+        val cleanup = runCatching {
+            platform.end(owner, reason, mediaCleanup)
+        }.getOrDefault(CallCleanupResult.Unknown)
+        operation.withLock {
+            if (cleanup == CallCleanupResult.Unknown) {
+                if (platformCleanupOwner == null || platformCleanupOwner == owner) {
+                    platformCleanupOwner = owner
+                }
+            } else if (platformCleanupOwner == owner) {
+                platformCleanupOwner = null
+            }
+        }
+        return cleanup
     }
 
     private companion object {

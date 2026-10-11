@@ -20,6 +20,7 @@ class NqrbCallingDirectoryApi(
     platformClient: HttpClient,
     private val apiBaseUrl: String,
     private val sessionVault: SessionVault,
+    private val nowEpochMillis: () -> Long = { kotlin.time.Clock.System.now().toEpochMilliseconds() },
 ) : CallingDirectory {
     private val client = platformClient.config {
         install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
@@ -35,7 +36,9 @@ class NqrbCallingDirectoryApi(
         if (response.status.value !in 200..299) {
             throw NqrbCallingDirectoryRequestException(response.status.value)
         }
-        return response.body<List<CallableParticipantDto>>()
+        val participants = response.body<List<CallableParticipantDto>>()
+        val receivedAt = nowEpochMillis()
+        return participants
             .map { participant ->
                 CallableParticipant(
                     membershipId = participant.membershipId,
@@ -46,7 +49,12 @@ class NqrbCallingDirectoryApi(
                     presenceEvidence = participant.presenceEvidence?.let { value ->
                         runCatching { PresenceEvidence.valueOf(value) }.getOrDefault(PresenceEvidence.Unknown)
                     } ?: PresenceEvidence.Unknown,
-                    presenceObservedAtEpochMillis = participant.presenceObservedAtUtc?.let(::parseEpochMillis),
+                    presenceObservedAtEpochMillis = participant.presenceObservedAtUtc?.let(::parseEpochMillis)
+                        ?: receivedAt.takeIf {
+                            participant.presenceObservedAtUtc == null &&
+                                participant.availability == "Online" &&
+                                (participant.presenceEvidence == null || participant.presenceEvidence == "Unknown")
+                        },
                     presenceFullyCovered = participant.presenceFullyCovered,
                 )
             }

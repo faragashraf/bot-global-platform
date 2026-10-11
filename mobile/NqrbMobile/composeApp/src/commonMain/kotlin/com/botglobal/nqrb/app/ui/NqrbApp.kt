@@ -723,6 +723,7 @@ private fun PeopleScreen(
     val colors = LocalNqrbColors.current
     val chatStrings = nqrbChatStrings(languageTag)
     val inviteRequester = remember { BringIntoViewRequester() }
+    val presenceTime = rememberNqrbPresenceTime(directory.participants)
     var query by remember { mutableStateOf(contactBook.searchQuery) }
     var editingContact by remember { mutableStateOf<NqrbContact?>(null) }
     var nicknameDraft by remember { mutableStateOf("") }
@@ -834,8 +835,11 @@ private fun PeopleScreen(
                         chatRealtimeActivityLabelForCounterpart(chat, contact.membershipId, chatStrings)
                     },
                     secondaryLabel = contact.nickname?.let { strings.nicknameOriginal.replace("%s", contact.displayName) },
-                    statusLabel = if (isBlocked) strings.blockedLabel else
-                        participant?.let { nqrbDirectoryAvailability(strings, it) },
+                    presence = if (isBlocked) {
+                        NqrbPresencePresentation(strings.blockedLabel, NqrbPresenceState.Unavailable)
+                    } else {
+                        nqrbPresencePresentation(strings, participant, nowEpochMillis = presenceTime)
+                    },
                     actionLabel = strings.removeContact,
                     actionEnabled = contactBook.mutationState != NqrbContactMutationState.Removing,
                     onAction = { appState.removeNqrbContact(contact.membershipId) },
@@ -1233,6 +1237,7 @@ private fun NqrbServerContactCard(
     nameUnreadLabel: String = "",
     realtimeActivityLabel: String? = null,
     secondaryLabel: String? = null,
+    presence: NqrbPresencePresentation? = null,
     statusLabel: String? = null,
     actionLabel: String,
     actionEnabled: Boolean,
@@ -1300,6 +1305,15 @@ private fun NqrbServerContactCard(
                 }
                 statusLabel?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                presence?.let {
+                    Text(
+                        it.label,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (it.isOnline) colors.presenceOnline else colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
             if (callLabel != null) {
@@ -1764,6 +1778,7 @@ private fun HomeScreen(
 ) {
     val colors = LocalNqrbColors.current
     val privateDirectory = privateCallingDirectory(directory, contactBook)
+    val presenceTime = rememberNqrbPresenceTime(privateDirectory.participants)
     Column(
         Modifier
             .fillMaxSize()
@@ -1778,7 +1793,7 @@ private fun HomeScreen(
             color = colors.textSecondary,
         )
         if (privateDirectory.status == CallingDirectoryStatus.Ready && privateDirectory.participants.isNotEmpty()) {
-            MadarOrbit(strings, chatStrings, privateDirectory, contactBook, chat, appState)
+            MadarOrbit(strings, chatStrings, privateDirectory, contactBook, chat, appState, presenceTime)
         } else {
             MadarEmptyCircle(strings, appState)
         }
@@ -1823,7 +1838,7 @@ private fun HomeScreen(
                 }
             }
         }
-        CallingDirectorySection(strings, chatStrings, privateDirectory, contactBook, chat, appState)
+        CallingDirectorySection(strings, chatStrings, privateDirectory, contactBook, chat, appState, presenceTime)
         if (microphoneBlocked) InfoNote(strings.microphoneDenied)
         Spacer(Modifier.height(NqrbSpacing.Sm))
     }
@@ -1904,7 +1919,7 @@ private fun MadarEmptyCircle(strings: NqrbStrings, appState: NqrbAppState) {
 }
 
 @Composable
-private fun MadarOrbit(strings: NqrbStrings, chatStrings: NqrbChatStrings, directory: CallingDirectorySnapshot, contactBook: NqrbContactBookSnapshot, chat: ChatSnapshot, appState: NqrbAppState) {
+private fun MadarOrbit(strings: NqrbStrings, chatStrings: NqrbChatStrings, directory: CallingDirectorySnapshot, contactBook: NqrbContactBookSnapshot, chat: ChatSnapshot, appState: NqrbAppState, presenceTime: Long) {
     val colors = LocalNqrbColors.current
     val people = if (directory.status == CallingDirectoryStatus.Ready) directory.participants.take(3) else emptyList()
     Box(Modifier.fillMaxWidth().height(245.dp), contentAlignment = Alignment.Center) {
@@ -1924,6 +1939,7 @@ private fun MadarOrbit(strings: NqrbStrings, chatStrings: NqrbChatStrings, direc
             person, strings, chatStrings, contactBook, Modifier.align(Alignment.TopStart).padding(start = 7.dp, top = 67.dp),
             unreadCount = chat.unreadCountForCounterpart(person.membershipId),
             realtimeActivityLabel = chatRealtimeActivityLabelForCounterpart(chat, person.membershipId, chatStrings),
+            presence = nqrbPresencePresentation(strings, person, contactBook.blockedAccounts.any { it.membershipId == person.membershipId }, presenceTime),
             onCall = { appState.requestOutgoingCall(person) },
             onMessage = { appState.openChatWith(person.membershipId) },
         ) }
@@ -1931,6 +1947,7 @@ private fun MadarOrbit(strings: NqrbStrings, chatStrings: NqrbChatStrings, direc
             person, strings, chatStrings, contactBook, Modifier.align(Alignment.TopEnd).padding(end = 8.dp, top = 22.dp),
             unreadCount = chat.unreadCountForCounterpart(person.membershipId),
             realtimeActivityLabel = chatRealtimeActivityLabelForCounterpart(chat, person.membershipId, chatStrings),
+            presence = nqrbPresencePresentation(strings, person, contactBook.blockedAccounts.any { it.membershipId == person.membershipId }, presenceTime),
             onCall = { appState.requestOutgoingCall(person) },
             onMessage = { appState.openChatWith(person.membershipId) },
         ) }
@@ -1938,6 +1955,7 @@ private fun MadarOrbit(strings: NqrbStrings, chatStrings: NqrbChatStrings, direc
             person, strings, chatStrings, contactBook, Modifier.align(Alignment.BottomEnd).padding(end = 25.dp, bottom = 31.dp),
             unreadCount = chat.unreadCountForCounterpart(person.membershipId),
             realtimeActivityLabel = chatRealtimeActivityLabelForCounterpart(chat, person.membershipId, chatStrings),
+            presence = nqrbPresencePresentation(strings, person, contactBook.blockedAccounts.any { it.membershipId == person.membershipId }, presenceTime),
             onCall = { appState.requestOutgoingCall(person) },
             onMessage = { appState.openChatWith(person.membershipId) },
         ) }
@@ -1959,11 +1977,13 @@ private fun OrbitPerson(
     modifier: Modifier = Modifier,
     unreadCount: Int,
     realtimeActivityLabel: String? = null,
+    presence: NqrbPresencePresentation,
     onCall: () -> Unit,
     onMessage: () -> Unit,
 ) {
     val colors = LocalNqrbColors.current
-    val available = true
+    val available = contactBook.blockedAccounts.none { it.membershipId == participant.membershipId }
+    val activityLabel = realtimeActivityLabel.takeIf { available }
     val displayName = privateContactDisplayName(contactBook, participant.membershipId, participant.displayName)
     Column(
         modifier,
@@ -1984,7 +2004,7 @@ private fun OrbitPerson(
             )
         }
         Box(
-            Modifier.heightIn(min = 48.dp).widthIn(min = 72.dp, max = 112.dp).clickable(onClick = onMessage).semantics {
+            Modifier.heightIn(min = 48.dp).widthIn(min = 72.dp, max = 112.dp).clickable(enabled = available, onClick = onMessage).semantics {
                 role = Role.Button
                 contentDescription = chatStrings.openChatWith(displayName)
             },
@@ -1998,11 +2018,15 @@ private fun OrbitPerson(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                realtimeActivityLabel?.let {
+                (activityLabel ?: presence.label).let {
                     Text(
                         it,
                         style = MaterialTheme.typography.labelSmall,
-                        color = colors.accent,
+                        color = when {
+                            activityLabel != null -> colors.accent
+                            presence.isOnline -> colors.presenceOnline
+                            else -> colors.textSecondary
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -2025,6 +2049,7 @@ private fun CallingDirectorySection(
     contactBook: NqrbContactBookSnapshot,
     chat: ChatSnapshot,
     appState: NqrbAppState,
+    presenceTime: Long,
 ) {
     val colors = LocalNqrbColors.current
     Text(
@@ -2051,15 +2076,15 @@ private fun CallingDirectorySection(
         CallingDirectoryStatus.Ready -> {
             InfoNote(strings.swipeToCallHint)
             directory.participants.forEach { participant ->
+                val blocked = contactBook.blockedAccounts.any { it.membershipId == participant.membershipId }
                 CallableParticipantCard(
-                    participant = participant,
                     displayName = privateContactDisplayName(contactBook, participant.membershipId, participant.displayName),
                     unreadCount = chat.unreadCountForCounterpart(participant.membershipId),
                     unreadLabel = chatStrings.unreadCount(chat.unreadCountForCounterpart(participant.membershipId)),
-                    realtimeActivityLabel = chatRealtimeActivityLabelForCounterpart(chat, participant.membershipId, chatStrings),
-                    status = nqrbDirectoryAvailability(strings, participant),
+                    realtimeActivityLabel = if (blocked) null else chatRealtimeActivityLabelForCounterpart(chat, participant.membershipId, chatStrings),
+                    status = nqrbPresencePresentation(strings, participant, blocked, presenceTime),
                     callLabel = strings.call,
-                    canCall = true,
+                    canCall = !blocked,
                     onCall = { appState.requestOutgoingCall(participant) },
                     nameActionLabel = chatStrings.openChatWith(
                         privateContactDisplayName(contactBook, participant.membershipId, participant.displayName),
@@ -2084,12 +2109,11 @@ private fun DirectoryRefreshAction(label: String, onClick: () -> Unit) {
 
 @Composable
 private fun CallableParticipantCard(
-    participant: CallableParticipant,
     displayName: String,
     unreadCount: Int = 0,
     unreadLabel: String = "",
     realtimeActivityLabel: String? = null,
-    status: String?,
+    status: NqrbPresencePresentation,
     callLabel: String,
     canCall: Boolean,
     onCall: () -> Unit,
@@ -2111,7 +2135,7 @@ private fun CallableParticipantCard(
             ) {
                 ParticipantAvatar(displayName)
                 Column(
-                    Modifier.weight(1f).heightIn(min = 48.dp).clickable(onClick = onNameClick).semantics {
+                    Modifier.weight(1f).heightIn(min = 48.dp).clickable(enabled = canCall, onClick = onNameClick).semantics {
                         role = Role.Button
                         contentDescription = nameActionLabel
                     },
@@ -2138,19 +2162,13 @@ private fun CallableParticipantCard(
                         }
                         NqrbUnreadBadge(unreadCount, unreadLabel)
                     }
-                    status?.let {
-                        Text(
-                            it,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (participant.availability == CallingParticipantAvailability.Online) {
-                                colors.positive
-                            } else {
-                                colors.textSecondary
-                            },
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Text(
+                        status.label,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (status.isOnline) colors.presenceOnline else colors.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 NqrbCallIconButton(
                     label = callLabel,

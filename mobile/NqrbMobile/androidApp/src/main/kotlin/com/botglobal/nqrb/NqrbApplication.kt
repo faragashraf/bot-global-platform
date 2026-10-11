@@ -47,9 +47,13 @@ import com.botglobal.mobile.platform.calling.CallState
 import com.botglobal.nqrb.chat.NqrbChatRealtime
 import com.botglobal.nqrb.presence.NqrbPresenceRuntime
 import com.botglobal.mobile.platform.presence.firebase.FirebasePresenceConfiguration
+import com.botglobal.mobile.platform.voice.AndroidAudioRouteOwnership
+import android.os.Build
 
 class NqrbApplication : Application(), FirebaseMessagingRuntimeOwner {
     lateinit var callRuntime: NqrbCallRuntime
+        private set
+    lateinit var audioRouteOwnership: AndroidAudioRouteOwnership
         private set
     lateinit var sessionVault: AndroidSecureSessionVault
         private set
@@ -131,15 +135,24 @@ class NqrbApplication : Application(), FirebaseMessagingRuntimeOwner {
             deviceCredentialVault = deviceCredentialVault,
             installation = installation,
         )
+        audioRouteOwnership = AndroidAudioRouteOwnership(
+            context = this,
+            enabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+        )
         callRuntime = NqrbCallRuntime(
             application = this,
             apiBaseUrl = BuildConfig.API_BASE_URL,
             sessionVault = sessionVault,
             restoreSession = {
                 val stored = (identityApi.availability.value as? com.botglobal.nqrb.app.data.NqrbSessionAvailability.Online)?.session
+                    ?: sessionVault.restore()
                 when {
                     stored == null -> runCatching { identityApi.restore() != null }.getOrDefault(false)
-                    stored.accessExpiresSoon() -> identityApi.restore() != null
+                    stored.accessExpired() -> runCatching { identityApi.restore() != null }.getOrDefault(false)
+                    stored.accessExpiresSoon() -> {
+                        val refreshed = runCatching { identityApi.restore() }.getOrNull()
+                        refreshed != null || sessionVault.restore()?.accessExpired() == false
+                    }
                     else -> true
                 }
             },
@@ -159,7 +172,13 @@ class NqrbApplication : Application(), FirebaseMessagingRuntimeOwner {
                 ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             },
         )
-        chatVoicePlayer = AndroidChatVoicePlayer(this, chatVoiceStore, callGuard)
+        chatVoicePlayer = AndroidChatVoicePlayer(
+            this,
+            chatVoiceStore,
+            callGuard,
+            proximityRoutingEnabled = true,
+            audioOwnership = audioRouteOwnership,
+        )
         val chatGateway = KtorChatGateway(
             createNqrbHttpClient(),
             BuildConfig.API_BASE_URL,
@@ -204,4 +223,8 @@ class NqrbApplication : Application(), FirebaseMessagingRuntimeOwner {
 
 private fun MobileSession.accessExpiresSoon(): Boolean = runCatching {
     Instant.parse(accessExpiresAtUtc) <= Clock.System.now() + 1.minutes
+}.getOrDefault(true)
+
+private fun MobileSession.accessExpired(): Boolean = runCatching {
+    Instant.parse(accessExpiresAtUtc) <= Clock.System.now()
 }.getOrDefault(true)

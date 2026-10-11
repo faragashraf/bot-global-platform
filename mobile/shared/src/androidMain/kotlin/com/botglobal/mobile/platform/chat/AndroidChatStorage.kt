@@ -11,6 +11,8 @@ import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
+import com.botglobal.mobile.platform.voice.AndroidAudioRouteOwnership
+import com.botglobal.mobile.platform.voice.AudioRouteLease
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -233,6 +235,8 @@ class AndroidChatVoicePlayer(
     private val context: Context,
     private val store: AndroidChatVoiceStore,
     private val calls: ChatActiveCallGuard,
+    proximityRoutingEnabled: Boolean = false,
+    private val audioOwnership: AndroidAudioRouteOwnership? = null,
 ) : ChatVoicePlayer {
     override val available = true
     private val mutableState = MutableStateFlow(ChatPlayback())
@@ -243,7 +247,34 @@ class AndroidChatVoicePlayer(
     private var generation = 0L
     private var player: MediaPlayer? = null
     private var focus: Any? = null
-    private val legacyFocus = AudioManager.OnAudioFocusChangeListener { if (it < 0) mediaScope.launch { stop() } }
+    private var sourceFile: File? = null
+    private var sourceKey: String? = null
+    private var routeToken: ChatVoiceRouteToken? = null
+    private val voiceRouting: AndroidChatVoiceRouting = AndroidChatVoiceRouting(context, proximityRoutingEnabled, calls, object : ChatVoiceRoutingPort {
+        override fun position(origin: Any): Int? = if (player === origin) {
+            runCatching { origin.currentPosition }.getOrElse {
+                mutableState.value.elapsedMilliseconds.takeIf { sourceKey == mutableState.value.key }
+            }
+        } else null
+        override fun reload(mode: ChatVoiceOutputMode, position: Int, autoplay: Boolean) {
+            val file = sourceFile ?: return
+            val key = sourceKey ?: return
+            preparePlayer(file, key, mode, position, autoplay)
+        }
+        override fun stop() { releasePlayer() }
+    }, audioOwnership)
+    private var legacyFocus: AudioManager.OnAudioFocusChangeListener? = null
+
+    init {
+        audioOwnership?.setPlaybackPreemptor {
+            withContext(Dispatchers.Main.immediate) { releasePlayer() }
+        }
+        audioOwnership?.setPrivatePreemptor { owner: AudioRouteLease ->
+            withContext(Dispatchers.Main.immediate) {
+                if (voiceRouting.revokeFromCoordinator(owner)) releasePlayer(releaseOwnership = false)
+            }
+        }
+    }
     override suspend fun play(scope: ChatAccountScope, localKey: String): Boolean {
         val ticket = withContext(Dispatchers.Main.immediate) { releasePlayer(); ++generation }
         val valid = withContext(Dispatchers.IO) { runCatching { store.read(scope, localKey) != null }.getOrDefault(false) }
@@ -264,43 +295,123 @@ class AndroidChatVoicePlayer(
     }
     private fun playFile(file: File, key: String): Boolean {
         releasePlayer()
-        if (calls.isCallActive()) return false
-        val audio = context.getSystemService(AudioManager::class.java)
-        val result = if (Build.VERSION.SDK_INT >= 26) {
-            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                .setOnAudioFocusChangeListener(legacyFocus)
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()).build()
-            focus = request; audio.requestAudioFocus(request)
-        } else {
-            @Suppress("DEPRECATION")
-            audio.requestAudioFocus(legacyFocus, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-        }
-        if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) { fail(key); return false }
+        voiceRouting.beginPlayback()
+        sourceFile = file
+        sourceKey = key
+        return preparePlayer(file, key, ChatVoiceOutputMode.Media, 0, true)
+    }
+    private fun preparePlayer(file: File, key: String, requestedMode: ChatVoiceOutputMode, position: Int, autoplay: Boolean): Boolean {
+        progressJob?.cancel(); progressJob = null
+        preparationJob?.cancel(); preparationJob = null
+        val previous = player
+        voiceRouting.detachForReplacement()
+        player = null
+        runCatching { previous?.release() }
+        abandonFocus()
+        if (calls.isCallActive()) { releasePlayer(); return false }
         return try {
             val created = MediaPlayer()
             player = created
-            mutableState.value = ChatPlayback(key, ChatPlaybackPhase.Preparing)
-            created.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             created.setDataSource(file.absolutePath)
-            created.setOnPreparedListener {
-                if (player !== it) return@setOnPreparedListener
-                preparationJob?.cancel(); preparationJob = null
-                if (calls.isCallActive()) { releasePlayer(); return@setOnPreparedListener }
-                if (runCatching { it.start() }.isFailure) { fail(key); return@setOnPreparedListener }
-                mutableState.value = ChatPlayback(key, ChatPlaybackPhase.Playing, 0, it.duration)
-                watchProgress(it)
-            }
-            created.setOnCompletionListener {
-                if (player === it) {
-                    val completed = mutableState.value.copy(phase = ChatPlaybackPhase.Completed, elapsedMilliseconds = mutableState.value.durationMilliseconds)
-                    releasePlayer(); mutableState.value = completed
-                }
-            }
-            created.setOnErrorListener { value, _, _ -> if (player === value) fail(key); true }
-            created.prepareAsync()
+            mutableState.value = ChatPlayback(key, ChatPlaybackPhase.Preparing, position, mutableState.value.durationMilliseconds)
             preparationJob = mediaScope.launch {
-                delay(5_000)
-                if (player === created && mutableState.value.phase == ChatPlaybackPhase.Preparing) fail(key)
+                var boundTicket: ChatVoiceRouteToken? = null
+                try {
+                    var mode = requestedMode
+                    var ticket = voiceRouting.attach(created, mode)
+                    if (mode == ChatVoiceOutputMode.Private && !voiceRouting.configurePrivate(created)) {
+                        voiceRouting.disablePrivate()
+                        mode = ChatVoiceOutputMode.Media
+                        ticket = voiceRouting.attach(created, mode)
+                    }
+                    if (player !== created || !voiceRouting.accepts(ticket)) return@launch
+                    routeToken = ticket
+                    boundTicket = ticket
+                    val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+                        if (change < 0) mediaScope.launch {
+                            if (player === created && voiceRouting.accepts(ticket)) stop()
+                        }
+                    }
+                    legacyFocus = focusListener
+                    val audio = context.getSystemService(AudioManager::class.java)
+                    val ownedPrivate = mode == ChatVoiceOutputMode.Private && audioOwnership?.isEnabled() == true
+                    val attributes = AudioAttributes.Builder()
+                        .setUsage(if (ownedPrivate) {
+                            AudioAttributes.USAGE_VOICE_COMMUNICATION
+                        } else AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .apply {
+                            if (Build.VERSION.SDK_INT >= 29 && mode == ChatVoiceOutputMode.Private) {
+                                setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE)
+                            }
+                        }
+                        .build()
+                    val result = if (Build.VERSION.SDK_INT >= 26) {
+                        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                            .setOnAudioFocusChangeListener(focusListener)
+                            .setAudioAttributes(attributes).build()
+                        focus = request
+                        audio.requestAudioFocus(request)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        audio.requestAudioFocus(
+                            focusListener,
+                            if (mode == ChatVoiceOutputMode.Private) AudioManager.STREAM_VOICE_CALL
+                            else AudioManager.STREAM_MUSIC,
+                            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+                        )
+                    }
+                    if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) { fail(key); return@launch }
+                    created.setAudioAttributes(attributes)
+                    fun ready(active: MediaPlayer) {
+                        if (player !== active || !voiceRouting.accepts(ticket)) return
+                        preparationJob?.cancel(); preparationJob = null
+                        if (calls.isCallActive()) { releasePlayer(); return }
+                        if (autoplay && runCatching { active.start() }.isFailure) { fail(key); return }
+                        mutableState.value = ChatPlayback(
+                            key,
+                            if (autoplay) ChatPlaybackPhase.Playing else ChatPlaybackPhase.Paused,
+                            position,
+                            active.duration,
+                        )
+                        if (autoplay) voiceRouting.onPlaying(ticket)
+                        if (player === active) watchProgress(active)
+                    }
+                    created.setOnPreparedListener {
+                        if (player !== it || !voiceRouting.accepts(ticket)) return@setOnPreparedListener
+                        if (calls.isCallActive()) { releasePlayer(); return@setOnPreparedListener }
+                        if (position > 0) {
+                            it.setOnSeekCompleteListener { ready(it) }
+                            val sought = runCatching {
+                                if (Build.VERSION.SDK_INT >= 26) it.seekTo(position.toLong(), MediaPlayer.SEEK_CLOSEST)
+                                else { @Suppress("DEPRECATION") it.seekTo(position) }
+                            }
+                            if (sought.isFailure) fail(key)
+                        } else ready(it)
+                    }
+                    created.setOnCompletionListener {
+                        if (player === it) {
+                            val completed = mutableState.value.copy(
+                                phase = ChatPlaybackPhase.Completed,
+                                elapsedMilliseconds = mutableState.value.durationMilliseconds,
+                            )
+                            releasePlayer()
+                            mutableState.value = completed
+                        }
+                    }
+                    created.setOnErrorListener { value, _, _ -> if (player === value) fail(key); true }
+                    created.prepareAsync()
+                    preparationJob = mediaScope.launch {
+                        delay(5_000)
+                        if (player === created && voiceRouting.accepts(ticket) &&
+                            mutableState.value.phase == ChatPlaybackPhase.Preparing
+                        ) fail(key)
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    if (player === created && boundTicket?.let(voiceRouting::accepts) != false) fail(key)
+                }
             }
             true
         } catch (_: Exception) { fail(key); false }
@@ -309,6 +420,7 @@ class AndroidChatVoicePlayer(
         progressJob?.cancel()
         progressJob = mediaScope.launch {
             while (player === active && isActive) {
+                if (calls.isCallActive()) { releasePlayer(); return@launch }
                 if (mutableState.value.phase == ChatPlaybackPhase.Playing)
                     mutableState.value = mutableState.value.copy(elapsedMilliseconds = runCatching { active.currentPosition }.getOrDefault(0))
                 delay(200)
@@ -317,26 +429,40 @@ class AndroidChatVoicePlayer(
     }
     override suspend fun pause() = withContext(Dispatchers.Main.immediate) {
         if (mutableState.value.phase == ChatPlaybackPhase.Playing) {
-            player?.pause(); mutableState.value = mutableState.value.copy(phase = ChatPlaybackPhase.Paused)
+            player?.pause()
+            mutableState.value = mutableState.value.copy(phase = ChatPlaybackPhase.Paused)
+            routeToken?.let(voiceRouting::onPaused)
         }
     }
     override suspend fun resume(): Boolean = withContext(Dispatchers.Main.immediate) {
         if (calls.isCallActive() || mutableState.value.phase != ChatPlaybackPhase.Paused || player == null) false
-        else { player?.start(); mutableState.value = mutableState.value.copy(phase = ChatPlaybackPhase.Playing); true }
+        else if (runCatching { player?.start() }.isFailure) {
+            routeToken?.let(voiceRouting::onPaused)
+            false
+        } else {
+            mutableState.value = mutableState.value.copy(phase = ChatPlaybackPhase.Playing)
+            routeToken?.let(voiceRouting::onPlaying)
+            true
+        }
     }
     override suspend fun stop() = withContext(Dispatchers.Main.immediate) { generation++; releasePlayer() }
     private fun fail(key: String) { releasePlayer(); mutableState.value = ChatPlayback(key, ChatPlaybackPhase.Failed) }
-    private fun releasePlayer() {
+    private fun releasePlayer(releaseOwnership: Boolean = true) {
         progressJob?.cancel(); progressJob = null
         preparationJob?.cancel(); preparationJob = null
+        routeToken = null
+        sourceFile = null
+        sourceKey = null
+        if (releaseOwnership) voiceRouting.release()
         runCatching { player?.stop() }; runCatching { player?.release() }; player = null; abandonFocus()
         mutableState.value = ChatPlayback()
     }
     private fun abandonFocus() {
         val audio = context.getSystemService(AudioManager::class.java)
         if (Build.VERSION.SDK_INT >= 26) (focus as? AudioFocusRequest)?.let(audio::abandonAudioFocusRequest)
-        else { @Suppress("DEPRECATION") audio.abandonAudioFocus(legacyFocus) }
+        else { @Suppress("DEPRECATION") legacyFocus?.let { audio.abandonAudioFocus(it) } }
         focus = null
+        legacyFocus = null
     }
 }
 

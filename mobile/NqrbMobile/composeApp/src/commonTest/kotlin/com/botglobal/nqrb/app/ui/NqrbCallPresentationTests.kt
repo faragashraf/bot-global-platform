@@ -10,6 +10,9 @@ import com.botglobal.mobile.platform.calling.CallState
 import com.botglobal.mobile.platform.calling.CallTerminationReason
 import com.botglobal.mobile.platform.calling.CallableParticipant
 import com.botglobal.mobile.platform.calling.CallingParticipantAvailability
+import com.botglobal.mobile.platform.calling.CallingDirectorySnapshot
+import com.botglobal.mobile.platform.calling.CallingDirectoryStatus
+import com.botglobal.mobile.platform.chat.ChatConversation
 import com.botglobal.mobile.platform.presence.PresenceEvidence
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -122,7 +125,7 @@ class NqrbCallPresentationTests {
         val onlineFromDirectory = cached.copy(
             availability = CallingParticipantAvailability.Online,
             presenceEvidence = PresenceEvidence.Unknown,
-            presenceObservedAtEpochMillis = null,
+            presenceObservedAtEpochMillis = 100_000,
             presenceFullyCovered = null,
         )
         val staleOnlineWithFreshDisconnect = onlineFromDirectory.copy(
@@ -139,7 +142,81 @@ class NqrbCallPresentationTests {
         assertEquals(english.currentlyUnavailable, nqrbDirectoryAvailability(english, verified, nowEpochMillis = 100_000))
         assertEquals(english.availabilityUnverified, nqrbDirectoryAvailability(english, verified, nowEpochMillis = 150_000))
         assertNull(nqrbDirectoryAvailabilityOrNull(english, verified, nowEpochMillis = 150_000))
+        assertEquals(NqrbPresenceState.Online, nqrbPresencePresentation(english, onlineFromDirectory, nowEpochMillis = 100_000).state)
+        assertEquals(NqrbPresenceState.Unavailable, nqrbPresencePresentation(english, verified, nowEpochMillis = 100_000).state)
+        assertEquals(NqrbPresenceState.Unverified, nqrbPresencePresentation(english, null, nowEpochMillis = 100_000).state)
         assertTrue(nqrbCallPresentation(english, presentSnapshot(CallState.Ended)).terminal)
+    }
+
+    @Test
+    fun cached_online_expires_at_the_deadline_even_without_a_network_or_chat_event() {
+        val legacy = CallableParticipant("member", "Person", CallingParticipantAvailability.Online,
+            presenceEvidence = PresenceEvidence.Unknown, presenceObservedAtEpochMillis = 100_000)
+        val connected = legacy.copy(presenceEvidence = PresenceEvidence.Connected)
+        listOf(legacy, connected).forEach { participant ->
+            assertTrue(nqrbPresencePresentation(english, participant, nowEpochMillis = 139_999).isOnline)
+            val deadline = nextNqrbPresenceDeadline(listOf(participant), 139_999)
+            assertEquals(140_000L, deadline)
+            assertEquals(NqrbPresenceState.Unverified,
+                nqrbPresencePresentation(english, participant, nowEpochMillis = deadline!!).state)
+            assertNull(nextNqrbPresenceDeadline(listOf(participant), deadline))
+        }
+        assertEquals(NqrbPresenceState.Unverified, nqrbPresencePresentation(english,
+            legacy.copy(presenceObservedAtEpochMillis = null), nowEpochMillis = 100_000).state)
+        assertEquals(NqrbPresenceState.Reachable, nqrbPresencePresentation(english,
+            legacy.copy(availability = CallingParticipantAvailability.Reachable), nowEpochMillis = 100_000).state)
+        assertEquals(NqrbPresenceState.Unverified, nqrbPresencePresentation(english,
+            legacy.copy(availability = CallingParticipantAvailability.Offline), nowEpochMillis = 100_000).state)
+    }
+
+    @Test
+    fun conversation_presence_uses_membership_reference_not_display_name_or_subject() {
+        val online = CallableParticipant(
+            membershipId = "membership-online",
+            displayName = "Different directory name",
+            availability = CallingParticipantAvailability.Offline,
+            presenceEvidence = PresenceEvidence.Connected,
+            presenceObservedAtEpochMillis = 100_000,
+        )
+        val conversation = ChatConversation(
+            conversationId = "conversation",
+            counterpartSubjectId = "membership-online",
+            counterpartReference = "membership-offline",
+            counterpartDisplayName = online.displayName,
+            lastSequence = 1,
+            lastReadSequence = 1,
+            updatedAtUtc = "2026-10-11T00:00:00Z",
+        )
+        val directory = CallingDirectorySnapshot(CallingDirectoryStatus.Ready, listOf(online))
+
+        assertEquals(
+            NqrbPresenceState.Unverified,
+            nqrbConversationPresence(english, conversation, directory, emptySet(), nowEpochMillis = 100_000).state,
+        )
+        assertEquals(
+            NqrbPresenceState.Online,
+            nqrbConversationPresence(
+                english,
+                conversation.copy(counterpartReference = "membership-online"),
+                directory,
+                emptySet(),
+                nowEpochMillis = 100_000,
+            ).state,
+        )
+        assertEquals(
+            NqrbPresenceState.Unavailable,
+            nqrbConversationPresence(
+                english,
+                conversation.copy(counterpartReference = "membership-online"),
+                directory,
+                setOf("membership-online"),
+                nowEpochMillis = 100_000,
+            ).state,
+        )
+        assertEquals(NqrbPresenceState.Unverified, nqrbConversationPresence(
+            english, conversation.copy(counterpartReference = "membership-online"), directory,
+            emptySet(), nowEpochMillis = 140_000,
+        ).state)
     }
 
     private fun present(

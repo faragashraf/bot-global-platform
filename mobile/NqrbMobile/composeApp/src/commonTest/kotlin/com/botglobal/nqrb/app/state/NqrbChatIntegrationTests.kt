@@ -10,6 +10,7 @@ import io.ktor.http.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collect
 import kotlin.test.*
 import com.botglobal.mobile.platform.calling.*
 import com.botglobal.mobile.platform.voice.*
@@ -154,10 +155,10 @@ class NqrbChatIntegrationTests {
         val api = Api { (identityApi.availability.value as? NqrbSessionAvailability.Online)?.session?.accessToken }
         val realtime = Realtime { (identityApi.availability.value as? NqrbSessionAvailability.Online)?.session?.accessToken }
         val chat = controller(api, disk, voices, realtime)
-        val push = Push(); val player = Player()
+        val push = Push(); val player = Player(); val recorder = Recorder(voices)
         val hostIdentity = FederatedIdentityController(UnavailableFederatedCredentialProvider, identityApi)
         val app = NqrbAppState(identity = hostIdentity, chat = chat, chatVoicePlayer = player,
-            accountProfile = identityApi, push = push, callActionScope = backgroundScope)
+            chatVoiceRecorder = recorder, accountProfile = identityApi, push = push, callActionScope = backgroundScope)
         app.startup(); runCurrent()
         assertIs<FederatedAuthenticationState.AuthenticationError>(hostIdentity.state.value)
         assertEquals(NqrbDestination.Chats, app.navigation.current)
@@ -180,11 +181,19 @@ class NqrbChatIntegrationTests {
         val previousHost = assertIs<FederatedAuthenticationState.SignedIn>(hostIdentity.state.value)
         assertEquals("token-2", previousHost.session.accessToken)
         // API.load itself rotates authority while FederatedIdentityController retains its prior MobileSession.
+        app.onForeground()
+        app.acceptChatStorageDisclosure(); runCurrent()
+        assertEquals(NqrbChatRecordingState.Recording, app.chatRecordingState.value)
+        val recordingEventsBeforeRefresh = realtime.activities.count { it.second == ChatRealtimeActivity.Recording }
         identityApi.load(session); runCurrent()
         assertEquals(previousHost, hostIdentity.state.value)
         assertEquals("token-3", api.captured.last())
         assertEquals("token-3", realtime.connected.last())
         assertTrue(realtime.disconnects >= 2)
+        assertTrue(realtime.activities.count { it.second == ChatRealtimeActivity.Recording } > recordingEventsBeforeRefresh)
+        assertEquals(ChatRealtimeActivity.Recording, realtime.activities.last().second)
+        assertEquals(NqrbChatRecordingState.Recording, app.chatRecordingState.value)
+        app.cancelChatRecording(); runCurrent()
         assertEquals(1, disk.value.textOutbox.size) // Delayed requests cannot erase durable work.
         assertEquals(0, push.activations)
         api.upload.complete(Unit); runCurrent()
@@ -316,6 +325,83 @@ class NqrbChatIntegrationTests {
         assertEquals(stopped, api.messageCalls)
     }
 
+    @Test fun validOnlineSendAndForegroundRefreshKeepAuthorityBindingAndHistoryWhileHintsStillSync() = runTest {
+        var authorityRefreshes = 0
+        val vault = Vault(session)
+        val identityApi = NqrbIdentityApi(HttpClient(MockEngine(MockEngineConfig().apply {
+            dispatcher = StandardTestDispatcher(testScheduler)
+            addHandler { request ->
+                assertTrue(request.url.encodedPath.endsWith("/api/mobile/nqrb/identity/refresh"))
+                authorityRefreshes++
+                respond(
+                    """{"accessToken":"token-$authorityRefreshes","accessExpiresAtUtc":"2099-01-01T00:00:00Z","refreshToken":"refresh","refreshExpiresAtUtc":"2099-02-01T00:00:00Z","identity":{"membershipId":"membership","subjectId":"subject","displayName":"Synthetic","isGuest":false,"applicationKey":"nqrb"}}""",
+                    HttpStatusCode.OK,
+                    headersOf(HttpHeaders.ContentType, "application/json"),
+                )
+            }
+        })), "https://synthetic.invalid", vault)
+        val disk = Store().apply {
+            value = value.copy(messages = mapOf("thread" to listOf(message("saved"))))
+        }
+        val voices = Voices()
+        val api = Api { (identityApi.availability.value as? NqrbSessionAvailability.Online)?.session?.accessToken }
+        api.upload.complete(Unit)
+        val realtime = Realtime { (identityApi.availability.value as? NqrbSessionAvailability.Online)?.session?.accessToken }
+        val chat = controller(api, disk, voices, realtime)
+        val hostIdentity = FederatedIdentityController(UnavailableFederatedCredentialProvider, identityApi)
+        val app = NqrbAppState(
+            identity = hostIdentity,
+            chat = chat,
+            chatVoiceRecorder = Recorder(voices),
+            accountProfile = identityApi,
+            push = Push(),
+            callActionScope = backgroundScope,
+        )
+        app.startup(); runCurrent()
+        app.onForeground(); app.openChat("thread"); runCurrent()
+        assertEquals(ChatLoadState.Ready, chat.state.value.state)
+        assertFalse(chat.state.value.retryableFailure)
+        assertEquals(account, chat.state.value.account)
+        assertTrue(chat.state.value.messages.getValue("thread").any { it.clientMessageId == "saved" })
+        assertTrue(api.pagedConversationCalls > 0)
+        val baselineRefreshes = authorityRefreshes
+        val baselineGeneration = chat.state.value.accountGeneration
+        val observed = mutableListOf<ChatSnapshot>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { chat.state.collect { observed += it } }
+
+        app.sendChatText("queued online"); runCurrent()
+        advanceTimeBy(3_500); runCurrent()
+
+        assertEquals(baselineRefreshes, authorityRefreshes)
+        assertEquals(baselineGeneration, chat.state.value.accountGeneration)
+        assertEquals(1, api.textCalls)
+        assertTrue(observed.none { snapshot ->
+            snapshot.account == null || snapshot.messages["thread"].orEmpty().none { it.clientMessageId == "saved" }
+        })
+
+        val incoming = message("received").copy(
+            messageId = "received",
+            clientMessageId = "received-client",
+            sequence = 3,
+            senderSubjectId = "peer",
+            text = "received after hint",
+        )
+        api.remoteMessages = listOf(incoming)
+        val beforeHintMessages = api.messageCalls
+        val beforeHintReads = api.readTokens.size
+        realtime.emitHint(ChatMessageHint("application", "thread", incoming.messageId, incoming.sequence, incoming.kind, incoming.createdAtUtc))
+        runCurrent()
+
+        assertTrue(chat.state.value.messages.getValue("thread").any { it.messageId == incoming.messageId })
+        app.markChatRead("thread", incoming.sequence); runCurrent()
+        assertTrue(api.messageCalls > beforeHintMessages)
+        assertTrue(api.readTokens.size > beforeHintReads)
+        assertFalse(chat.state.value.retryableFailure)
+        assertEquals(baselineRefreshes, authorityRefreshes)
+        assertEquals(baselineGeneration, chat.state.value.accountGeneration)
+        app.onBackground(); runCurrent()
+    }
+
     @Test fun remoteVoiceFailureIsKeyedInlineAndRetryMakesOneNewTransfer() = runTest {
         val disk = Store(); val voices = Voices(); val player = Player(); val api = Api()
         val chat = controller(api, disk, voices); val app = app(chat, Recorder(voices), backgroundScope, player)
@@ -341,6 +427,176 @@ class NqrbChatIntegrationTests {
             val strings = nqrbChatStrings(language)
             assertNotEquals(strings.localUnavailable, strings.voiceRejected)
             assertNotEquals(strings.textFailure(ChatTextFailure.Forbidden), strings.textFailure(ChatTextFailure.Conflict))
+        }
+    }
+
+    @Test fun deferredPlayerStopCannotStartRecordingAfterLifecycleInvalidation() = runTest {
+        for (event in listOf("cancel", "stop", "background", "call")) {
+            val disk = Store(); val voices = Voices(); val recorder = Recorder(voices); val player = Player()
+            val realtime = Realtime { session.accessToken }
+            val signals = Signals(); val calls = CallSessionController(backgroundScope, signals, SilentVoice())
+            val app = app(controller(Api(), disk, voices, realtime), recorder, backgroundScope, player, calls)
+            app.startup(); app.onForeground(); app.openChat("thread"); runCurrent()
+            val stopEntered = CompletableDeferred<Unit>()
+            val releaseStop = CompletableDeferred<Unit>()
+            player.stopEntered = stopEntered
+            player.stopWait = releaseStop
+
+            app.acceptChatStorageDisclosure(); runCurrent(); stopEntered.await()
+            when (event) {
+                "cancel" -> app.cancelChatRecording()
+                "stop" -> app.finishChatRecording()
+                "background" -> app.onBackground()
+                "call" -> signals.events.emit(
+                    CallSignalingEvent.IncomingOffered(
+                        CallId("player-stop-$event"),
+                        "nqrb",
+                        CallParticipant("peer", "Peer"),
+                    ),
+                )
+            }
+            runCurrent()
+            releaseStop.complete(Unit); runCurrent()
+
+            assertEquals(0, recorder.starts, event)
+            assertNotEquals(NqrbChatRecordingState.Recording, app.chatRecordingState.value, event)
+            assertTrue(realtime.activities.none { it.second == ChatRealtimeActivity.Recording }, event)
+        }
+    }
+
+    @Test fun recordingEntryCancellationBeforeDispatcherRunsCannotCreateRecorderOrPublisher() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        val voices = Voices()
+        val recorder = Recorder(voices)
+        val realtime = Realtime { session.accessToken }
+        val app = app(controller(Api(), Store(), voices, realtime), recorder, scope)
+        app.startup(); app.onForeground(); app.openChat("thread"); runCurrent()
+
+        app.acceptChatStorageDisclosure()
+        app.cancelChatRecording() // Intentionally no runCurrent between request and cancellation.
+        runCurrent()
+        assertEquals(0, recorder.starts)
+        assertTrue(realtime.activities.none { it.second == ChatRealtimeActivity.Recording })
+
+        app.requestChatVoiceRecording()
+        app.finishAndSendChatRecording() // Pointer-up before the queued permission path enters.
+        runCurrent()
+        assertEquals(0, recorder.starts)
+        assertTrue(realtime.activities.none { it.second == ChatRealtimeActivity.Recording })
+        scope.cancel()
+    }
+
+    @Test fun deferredRecorderStartCannotResurrectAcrossLifecycleExitsOrCancelNewerRecording() = runTest {
+        for (event in listOf("cancel", "stop", "background", "leave", "call", "logout", "deletion")) {
+            val disk = Store(); val voices = Voices(); val recorder = Recorder(voices)
+            val realtime = Realtime { session.accessToken }
+            val signals = Signals(); val calls = CallSessionController(backgroundScope, signals, SilentVoice())
+            val app = app(controller(Api(), disk, voices, realtime), recorder, backgroundScope, calls = calls)
+            app.startup(); app.onForeground(); app.openChat("thread"); runCurrent()
+            val startEntered = CompletableDeferred<Unit>()
+            val releaseStart = CompletableDeferred<Unit>()
+            recorder.startEntered = startEntered
+            recorder.startWait = releaseStart
+
+            app.acceptChatStorageDisclosure(); runCurrent(); startEntered.await()
+            when (event) {
+                "cancel" -> app.cancelChatRecording()
+                "stop" -> app.finishChatRecording()
+                "background" -> app.onBackground()
+                "leave" -> app.leaveChat()
+                "call" -> signals.events.emit(
+                    CallSignalingEvent.IncomingOffered(
+                        CallId("recorder-start-$event"),
+                        "nqrb",
+                        CallParticipant("peer", "Peer"),
+                    ),
+                )
+                "logout" -> {
+                    val logout = async { app.logout() }
+                    runCurrent()
+                    logout.await()
+                }
+                "deletion" -> {
+                    val deletion = async { app.deleteAccount() }
+                    runCurrent()
+                    deletion.await()
+                }
+            }
+            runCurrent()
+            releaseStart.complete(Unit); runCurrent()
+
+            assertNotEquals(NqrbChatRecordingState.Recording, app.chatRecordingState.value, event)
+            assertTrue(realtime.activities.none { it.second == ChatRealtimeActivity.Recording }, event)
+            assertTrue(recorder.cancellations >= 2, event)
+        }
+
+        val disk = Store(); val voices = Voices(); val recorder = Recorder(voices)
+        val realtime = Realtime { session.accessToken }
+        val app = app(controller(Api(), disk, voices, realtime), recorder, backgroundScope)
+        app.startup(); app.onForeground(); app.openChat("thread"); runCurrent()
+        val releaseFirstStart = CompletableDeferred<Unit>()
+        recorder.startWait = releaseFirstStart
+        app.acceptChatStorageDisclosure(); runCurrent()
+        app.cancelChatRecording()
+        app.acceptChatStorageDisclosure(); runCurrent()
+        releaseFirstStart.complete(Unit); runCurrent()
+
+        assertEquals(2, recorder.starts)
+        assertEquals(NqrbChatRecordingState.Recording, app.chatRecordingState.value)
+        assertEquals(ChatRealtimeActivity.Recording, realtime.activities.last().second)
+        app.cancelChatRecording(); runCurrent()
+    }
+
+    @Test fun recordingActivityRenewsAndClearsAcrossEveryExistingLifecycleExit() = runTest {
+        for (exit in listOf("cancel", "finish", "automatic", "background", "leave", "call", "logout")) {
+            val disk = Store()
+            val voices = Voices()
+            val recorder = Recorder(voices).apply { stopDraft = draft() }
+            val realtime = Realtime { session.accessToken }
+            val signals = Signals()
+            val calls = CallSessionController(backgroundScope, signals, SilentVoice())
+            val app = app(controller(Api(), disk, voices, realtime), recorder, backgroundScope, calls = calls)
+            app.startup()
+            app.openChat("thread")
+            runCurrent()
+
+            app.acceptChatStorageDisclosure()
+            runCurrent()
+            assertEquals(ChatRealtimeActivity.Recording, realtime.activities.last().second, exit)
+
+            app.setChatTyping("thread", false)
+            advanceTimeBy(8_100)
+            runCurrent()
+            assertTrue(realtime.activities.count { it.second == ChatRealtimeActivity.Recording } >= 3, exit)
+            assertEquals(ChatRealtimeActivity.Recording, realtime.activities.last().second, exit)
+
+            when (exit) {
+                "cancel" -> app.cancelChatRecording()
+                "finish" -> app.finishChatRecording()
+                "automatic" -> recorder.complete(draft())
+                "background" -> app.onBackground()
+                "leave" -> app.leaveChat()
+                "call" -> signals.events.emit(
+                    CallSignalingEvent.IncomingOffered(
+                        CallId("recording-interruption"),
+                        "nqrb",
+                        CallParticipant("peer", "Peer"),
+                    ),
+                )
+                "logout" -> {
+                    val logout = async { app.logout() }
+                    runCurrent()
+                    logout.await()
+                }
+            }
+            runCurrent()
+
+            assertEquals(ChatRealtimeActivity.Idle, realtime.activities.last().second, exit)
+            val afterCleanup = realtime.activities.size
+            advanceTimeBy(4_000)
+            runCurrent()
+            assertEquals(afterCleanup, realtime.activities.size, exit)
         }
     }
 
@@ -386,7 +642,19 @@ class NqrbChatIntegrationTests {
     }
     private class Recorder(private val voices: Voices) : ChatVoiceRecorder by UnavailableChatVoiceRecorder {
         override val available = true
-        override suspend fun start(scope: ChatAccountScope, conversationId: String) = true
+        var stopDraft: ChatVoiceDraft? = null
+        var cancellations = 0
+        var starts = 0
+        var startEntered: CompletableDeferred<Unit>? = null
+        var startWait: CompletableDeferred<Unit>? = null
+        override suspend fun start(scope: ChatAccountScope, conversationId: String): Boolean {
+            starts++
+            startEntered?.complete(Unit)
+            startWait?.also { startWait = null }?.await()
+            return true
+        }
+        override suspend fun stop() = stopDraft
+        override suspend fun cancel() { cancellations++ }
         private var completion: (ChatVoiceDraft?) -> Unit = {}
         override fun onAutomaticStop(callback: (ChatVoiceDraft?) -> Unit) { completion = callback }
         fun complete(draft: ChatVoiceDraft) = completion(draft)
@@ -395,6 +663,8 @@ class NqrbChatIntegrationTests {
     private class Player : ChatVoicePlayer by UnavailableChatVoicePlayer {
         var lastKey: String? = null
         val played = mutableListOf<String>()
+        var stopEntered: CompletableDeferred<Unit>? = null
+        var stopWait: CompletableDeferred<Unit>? = null
         private val mutablePlayback = MutableStateFlow(ChatPlayback())
         override val state = mutablePlayback.asStateFlow()
         override suspend fun play(scope: ChatAccountScope, localKey: String): Boolean {
@@ -413,7 +683,11 @@ class NqrbChatIntegrationTests {
             mutablePlayback.value = mutablePlayback.value.copy(phase = ChatPlaybackPhase.Playing)
             return true
         }
-        override suspend fun stop() { mutablePlayback.value = ChatPlayback() }
+        override suspend fun stop() {
+            stopEntered?.complete(Unit)
+            stopWait?.also { stopWait = null }?.await()
+            mutablePlayback.value = ChatPlayback()
+        }
         fun complete() {
             val current = mutablePlayback.value
             mutablePlayback.value = current.copy(phase = ChatPlaybackPhase.Completed, elapsedMilliseconds = current.durationMilliseconds)
@@ -445,12 +719,22 @@ class NqrbChatIntegrationTests {
     }
     private class Realtime(private val credential: () -> String?) : ChatRealtime {
         val connected = mutableListOf<String>(); var disconnects = 0
-        override suspend fun connect(onHint: suspend (ChatMessageHint) -> Unit) { credential()?.let(connected::add) }
+        val activities = mutableListOf<Pair<String, ChatRealtimeActivity>>()
+        private var hint: suspend (ChatMessageHint) -> Unit = {}
+        override suspend fun connect(onHint: suspend (ChatMessageHint) -> Unit) {
+            hint = onHint
+            credential()?.let(connected::add)
+        }
         override suspend fun disconnect() { disconnects++ }
+        override suspend fun setPresence(conversationId: String, activity: ChatRealtimeActivity) {
+            activities += conversationId to activity
+        }
+        suspend fun emitHint(value: ChatMessageHint) = hint(value)
     }
     private inner class Api(private val credential: (() -> String?)? = null) : ChatGateway by UnavailableChatGateway {
         val captured = mutableListOf<String?>(); var textCalls = 0; var voiceCalls = 0
-        var conversationCalls = 0; var messageCalls = 0
+        var conversationCalls = 0; var pagedConversationCalls = 0; var messageCalls = 0
+        var remoteMessages = emptyList<ChatMessage>()
         val ackTokens = mutableListOf<String?>(); val readTokens = mutableListOf<String?>()
         val upload = CompletableDeferred<Unit>()
         var downloadWait: CompletableDeferred<Unit>? = null
@@ -464,6 +748,10 @@ class NqrbChatIntegrationTests {
             val token = credential?.invoke(); captured += token
             return object : ChatGateway by this@Api {
                 override suspend fun context() = if (credential != null && token != credential.invoke()) ChatGatewayResult.AuthenticationRequired else ChatGatewayResult.Success(account)
+                override suspend fun conversations(cursor: String?): ChatGatewayResult<ChatPage<ChatConversation>> {
+                    if (credential != null && token != credential.invoke()) return ChatGatewayResult.AuthenticationRequired
+                    return this@Api.conversations(cursor)
+                }
                 override suspend fun sendText(message: PendingChatText): ChatGatewayResult<ChatMessage> {
                     if (credential != null && token != credential.invoke()) return ChatGatewayResult.AuthenticationRequired
                     return this@Api.sendText(message)
@@ -482,8 +770,13 @@ class NqrbChatIntegrationTests {
         override suspend fun conversations(): ChatGatewayResult<ChatPage<ChatConversation>> {
             conversationCalls++; return ChatGatewayResult.Success(ChatPage(listOf(conversation), false))
         }
+        override suspend fun conversations(cursor: String?): ChatGatewayResult<ChatPage<ChatConversation>> {
+            pagedConversationCalls++
+            return conversations()
+        }
         override suspend fun messages(conversationId: String, afterSequence: Long): ChatGatewayResult<ChatPage<ChatMessage>> {
-            messageCalls++; return ChatGatewayResult.Success(ChatPage<ChatMessage>(emptyList(), false))
+            messageCalls++
+            return ChatGatewayResult.Success(ChatPage(remoteMessages.filter { it.conversationId == conversationId && it.sequence > afterSequence }, false))
         }
         override suspend fun sendText(message: PendingChatText): ChatGatewayResult<ChatMessage> { textCalls++; upload.await(); return ChatGatewayResult.Success(message(message.clientMessageId).copy(text = message.text)) }
         override suspend fun sendVoice(conversationId: String, clientMessageId: String, draft: ChatVoiceDraft, bytes: ByteArray): ChatGatewayResult<ChatMessage> {
