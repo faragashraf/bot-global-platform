@@ -3,6 +3,8 @@ package com.botglobal.nqrb.app.ui
 import com.botglobal.mobile.platform.chat.ChatMessage
 import com.botglobal.mobile.platform.chat.ChatConversation
 import com.botglobal.mobile.platform.chat.ChatRealtimeActivity
+import com.botglobal.mobile.platform.chat.ChatRealtimeActivityIndicator
+import com.botglobal.mobile.platform.chat.ChatSnapshot
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -98,6 +100,44 @@ class NqrbChatUiTests {
         assertEquals("Typing…", chatRealtimeActivityLabel(ChatRealtimeActivity.Typing, nqrbChatStrings("en")))
         assertEquals("يسجل رسالة صوتية…", chatRealtimeActivityLabel(ChatRealtimeActivity.Recording, nqrbChatStrings("ar")))
         assertEquals(null, chatRealtimeActivityLabel(ChatRealtimeActivity.Idle, nqrbChatStrings("en")))
+    }
+
+    @Test
+    fun realtimeActivityLabelFollowsCounterpartReference() {
+        val snapshot = ChatSnapshot(
+            conversations = listOf(
+                ChatConversation(
+                    conversationId = "conversation-ashraf",
+                    counterpartSubjectId = "subject-ashraf",
+                    counterpartReference = "membership-ashraf",
+                    counterpartDisplayName = "Ashraf",
+                    lastSequence = 1,
+                    lastReadSequence = 1,
+                    updatedAtUtc = "2026-10-10T16:00:00Z",
+                ),
+                ChatConversation(
+                    conversationId = "conversation-bero",
+                    counterpartSubjectId = "subject-bero",
+                    counterpartReference = "membership-bero",
+                    counterpartDisplayName = "Bero",
+                    lastSequence = 1,
+                    lastReadSequence = 1,
+                    updatedAtUtc = "2026-10-10T16:00:00Z",
+                ),
+            ),
+            realtimeActivities = mapOf(
+                "conversation-bero" to ChatRealtimeActivityIndicator(
+                    conversationId = "conversation-bero",
+                    subjectId = "subject-bero",
+                    activity = ChatRealtimeActivity.Recording,
+                    changedAtUtc = "2026-10-10T16:01:00Z",
+                    expiresAtUtc = "2026-10-10T16:01:05Z",
+                ),
+            ),
+        )
+
+        assertEquals("Recording a voice note…", chatRealtimeActivityLabelForCounterpart(snapshot, "membership-bero", nqrbChatStrings("en")))
+        assertEquals(null, chatRealtimeActivityLabelForCounterpart(snapshot, "membership-ashraf", nqrbChatStrings("en")))
     }
 
     private fun textMessage(sequence: Long) = ChatMessage(

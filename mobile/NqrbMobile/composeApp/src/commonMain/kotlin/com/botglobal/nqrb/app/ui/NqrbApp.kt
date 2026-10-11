@@ -828,6 +828,11 @@ private fun PeopleScreen(
                     displayName = contact.nickname ?: contact.displayName,
                     nameUnreadCount = chat.unreadCountForCounterpart(contact.membershipId),
                     nameUnreadLabel = chatStrings.unreadCount(chat.unreadCountForCounterpart(contact.membershipId)),
+                    realtimeActivityLabel = if (isBlocked) {
+                        null
+                    } else {
+                        chatRealtimeActivityLabelForCounterpart(chat, contact.membershipId, chatStrings)
+                    },
                     secondaryLabel = contact.nickname?.let { strings.nicknameOriginal.replace("%s", contact.displayName) },
                     statusLabel = if (isBlocked) strings.blockedLabel else
                         participant?.let { nqrbDirectoryAvailability(strings, it) },
@@ -1226,6 +1231,7 @@ private fun NqrbServerContactCard(
     displayName: String,
     nameUnreadCount: Int = 0,
     nameUnreadLabel: String = "",
+    realtimeActivityLabel: String? = null,
     secondaryLabel: String? = null,
     statusLabel: String? = null,
     actionLabel: String,
@@ -1277,6 +1283,16 @@ private fun NqrbServerContactCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    realtimeActivityLabel?.let {
+                        Text(
+                            it,
+                            modifier = Modifier.widthIn(max = 118.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     NqrbUnreadBadge(nameUnreadCount, nameUnreadLabel)
                 }
                 secondaryLabel?.let {
@@ -1854,6 +1870,17 @@ internal fun privateContactDisplayName(contactBook: NqrbContactBookSnapshot, mem
     (contactBook.contacts.firstOrNull { it.membershipId == membershipId }
         ?: contactBook.resolvedCallContacts[membershipId])?.nickname?.takeIf(String::isNotBlank) ?: publicName
 
+internal fun chatRealtimeActivityLabelForCounterpart(
+    snapshot: ChatSnapshot,
+    counterpartReference: String,
+    strings: NqrbChatStrings,
+): String? {
+    val conversationId = snapshot.conversations.firstOrNull {
+        it.counterpartReference == counterpartReference
+    }?.conversationId ?: return null
+    return snapshot.realtimeActivities[conversationId]?.let { chatRealtimeActivityLabel(it.activity, strings) }
+}
+
 
 @Composable
 private fun MadarEmptyCircle(strings: NqrbStrings, appState: NqrbAppState) {
@@ -1896,18 +1923,21 @@ private fun MadarOrbit(strings: NqrbStrings, chatStrings: NqrbChatStrings, direc
         people.getOrNull(0)?.let { person -> OrbitPerson(
             person, strings, chatStrings, contactBook, Modifier.align(Alignment.TopStart).padding(start = 7.dp, top = 67.dp),
             unreadCount = chat.unreadCountForCounterpart(person.membershipId),
+            realtimeActivityLabel = chatRealtimeActivityLabelForCounterpart(chat, person.membershipId, chatStrings),
             onCall = { appState.requestOutgoingCall(person) },
             onMessage = { appState.openChatWith(person.membershipId) },
         ) }
         people.getOrNull(1)?.let { person -> OrbitPerson(
             person, strings, chatStrings, contactBook, Modifier.align(Alignment.TopEnd).padding(end = 8.dp, top = 22.dp),
             unreadCount = chat.unreadCountForCounterpart(person.membershipId),
+            realtimeActivityLabel = chatRealtimeActivityLabelForCounterpart(chat, person.membershipId, chatStrings),
             onCall = { appState.requestOutgoingCall(person) },
             onMessage = { appState.openChatWith(person.membershipId) },
         ) }
         people.getOrNull(2)?.let { person -> OrbitPerson(
             person, strings, chatStrings, contactBook, Modifier.align(Alignment.BottomEnd).padding(end = 25.dp, bottom = 31.dp),
             unreadCount = chat.unreadCountForCounterpart(person.membershipId),
+            realtimeActivityLabel = chatRealtimeActivityLabelForCounterpart(chat, person.membershipId, chatStrings),
             onCall = { appState.requestOutgoingCall(person) },
             onMessage = { appState.openChatWith(person.membershipId) },
         ) }
@@ -1928,6 +1958,7 @@ private fun OrbitPerson(
     contactBook: NqrbContactBookSnapshot,
     modifier: Modifier = Modifier,
     unreadCount: Int,
+    realtimeActivityLabel: String? = null,
     onCall: () -> Unit,
     onMessage: () -> Unit,
 ) {
@@ -1953,19 +1984,30 @@ private fun OrbitPerson(
             )
         }
         Box(
-            Modifier.heightIn(min = 48.dp).widthIn(min = 72.dp).clickable(onClick = onMessage).semantics {
+            Modifier.heightIn(min = 48.dp).widthIn(min = 72.dp, max = 112.dp).clickable(onClick = onMessage).semantics {
                 role = Role.Button
                 contentDescription = chatStrings.openChatWith(displayName)
             },
             contentAlignment = Alignment.TopCenter,
         ) {
-            Text(
-                displayName.substringBefore(' ').take(10),
-                style = MaterialTheme.typography.labelMedium,
-                color = if (available) colors.textPrimary else colors.textSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    displayName.substringBefore(' ').take(10),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (available) colors.textPrimary else colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                realtimeActivityLabel?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             NqrbUnreadBadge(
                 unreadCount,
                 chatStrings.unreadCount(unreadCount),
@@ -2014,6 +2056,7 @@ private fun CallingDirectorySection(
                     displayName = privateContactDisplayName(contactBook, participant.membershipId, participant.displayName),
                     unreadCount = chat.unreadCountForCounterpart(participant.membershipId),
                     unreadLabel = chatStrings.unreadCount(chat.unreadCountForCounterpart(participant.membershipId)),
+                    realtimeActivityLabel = chatRealtimeActivityLabelForCounterpart(chat, participant.membershipId, chatStrings),
                     status = nqrbDirectoryAvailability(strings, participant),
                     callLabel = strings.call,
                     canCall = true,
@@ -2045,6 +2088,7 @@ private fun CallableParticipantCard(
     displayName: String,
     unreadCount: Int = 0,
     unreadLabel: String = "",
+    realtimeActivityLabel: String? = null,
     status: String?,
     callLabel: String,
     canCall: Boolean,
@@ -2082,6 +2126,16 @@ private fun CallableParticipantCard(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        realtimeActivityLabel?.let {
+                            Text(
+                                it,
+                                modifier = Modifier.widthIn(max = 118.dp),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         NqrbUnreadBadge(unreadCount, unreadLabel)
                     }
                     status?.let {
