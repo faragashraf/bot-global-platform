@@ -1153,7 +1153,7 @@ class CallSessionController(
             CallState.Reconnecting,
             CallState.Ending,
         )
-        private const val UnreachedCallTimeoutMillis = 5_000L
+        private const val UnreachedCallTimeoutMillis = 20_000L
         private const val PlatformCleanupRetryAttempts = 12
         private const val PlatformCleanupRetryDelayMillis = 250L
         private const val PlatformCleanupRetryTimeoutMillis = 750L

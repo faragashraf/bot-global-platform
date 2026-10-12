@@ -101,7 +101,7 @@ class CallSessionControllerTests {
     }
 
     @Test
-    fun nqrb_outgoing_call_ends_quickly_when_no_device_receipt_arrives() = runTest {
+    fun nqrb_outgoing_call_waits_before_ending_when_no_device_receipt_arrives() = runTest {
         val operationOrder = mutableListOf<String>()
         val signaling = FakeSignaling(operationOrder)
         val voice = FakeVoice(operationOrder)
@@ -112,6 +112,12 @@ class CallSessionControllerTests {
 
         assertIs<StartCallResult.Started>(session.start(request()))
         advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals(CallState.Connecting, session.state.value.state)
+        assertEquals(0, signaling.ends)
+        assertEquals(0, platform.endCount)
+
+        advanceTimeBy(15_000)
         runCurrent()
 
         assertEquals(CallState.Ended, session.state.value.state)
@@ -137,7 +143,7 @@ class CallSessionControllerTests {
             CallDeliveryStatus(started.callId, CallDeliveryState.Presented, revision = 2),
         ))
         runCurrent()
-        advanceTimeBy(5_000)
+        advanceTimeBy(20_000)
         runCurrent()
 
         assertEquals(CallState.Connecting, session.state.value.state)
