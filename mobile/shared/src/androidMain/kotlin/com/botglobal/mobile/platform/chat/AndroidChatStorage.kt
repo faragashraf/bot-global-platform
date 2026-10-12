@@ -32,6 +32,19 @@ import kotlinx.coroutines.flow.asStateFlow
 private val ChatDiskLock = Any()
 private const val ChatVoiceLogTag = "ChatVoiceRecorder"
 private const val ChatVoiceMinimumStopMilliseconds = 700L
+private data class ChatVoiceRecordingProfile(
+    val name: String,
+    val source: Int,
+    val sampleRate: Int? = null,
+    val bitRate: Int? = null,
+    val channels: Int? = null,
+)
+
+private val ChatVoiceRecordingProfiles = listOf(
+    ChatVoiceRecordingProfile("aac-mono-16k", MediaRecorder.AudioSource.MIC, sampleRate = 16_000, bitRate = 32_000, channels = 1),
+    ChatVoiceRecordingProfile("aac-mono-default-rate", MediaRecorder.AudioSource.MIC, bitRate = 64_000, channels = 1),
+    ChatVoiceRecordingProfile("aac-platform-default", MediaRecorder.AudioSource.MIC),
+)
 
 class AndroidChatDurableStore(context: Context) : ChatDurableStore {
     private val root = durableDirectory(File(context.noBackupFilesDir, "platform-chat/state"))
@@ -152,26 +165,16 @@ class AndroidChatVoiceRecorder(
     override suspend fun start(scope: ChatAccountScope, conversationId: String): Boolean = withContext(Dispatchers.Main.immediate) {
         if (recorder != null || calls.isCallActive() || !permission.isGranted()) return@withContext false
         val audio = context.getSystemService(AudioManager::class.java)
-        if (!requestFocus(audio, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE, AudioAttributes.USAGE_VOICE_COMMUNICATION)) return@withContext false
+        if (!requestRecordingFocus(audio)) return@withContext false
         owner = scope; this@AndroidChatVoiceRecorder.conversationId = conversationId
         val target = store.draftFile(scope, conversationId)
         try {
-            @Suppress("DEPRECATION")
-            val created = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
-            recorder = created
-            created.setAudioSource(MediaRecorder.AudioSource.MIC)
-            created.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            created.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            created.setAudioSamplingRate(44_100)
-            created.setAudioEncodingBitRate(64_000)
-            created.setMaxDuration(300_000)
-            created.setMaxFileSize(10L * 1024 * 1024)
-            created.setOnInfoListener { _, what, _ ->
-                if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED || what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED)
-                    mediaScope.launch { automaticStop(stop()) }
-            }
-            created.setOutputFile(target.absolutePath)
-            created.prepare(); created.start()
+            val created = ChatVoiceRecordingProfiles.firstNotNullOfOrNull { profile ->
+                target.delete()
+                runCatching { startRecorder(profile, target) }
+                    .onFailure { logRecorderFailure("start-${profile.name}", it) }
+                    .getOrNull()
+            } ?: throw java.io.IOException("chat voice recorder unavailable")
             recorder = created; file = target; startedAt = SystemClock.elapsedRealtime(); amplitudes.clear()
             mutableProgress.value = ChatRecordingProgress()
             amplitudeJob = mediaScope.launch {
@@ -183,12 +186,45 @@ class AndroidChatVoiceRecorder(
                 }
             }
             true
-        } catch (_: Exception) { runCatching { recorder?.release() }; recorder = null; file = null; target.delete(); abandonFocus(); false }
+        } catch (_: Exception) {
+            runCatching { recorder?.release() }
+            recorder = null; file = null; owner = null; this@AndroidChatVoiceRecorder.conversationId = null
+            target.delete(); abandonFocus(); false
+        }
+    }
+    private fun startRecorder(profile: ChatVoiceRecordingProfile, target: File): MediaRecorder {
+        @Suppress("DEPRECATION")
+        val created = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
+        try {
+            created.setAudioSource(profile.source)
+            created.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            created.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            profile.channels?.let(created::setAudioChannels)
+            profile.sampleRate?.let(created::setAudioSamplingRate)
+            profile.bitRate?.let(created::setAudioEncodingBitRate)
+            created.setMaxDuration(300_000)
+            created.setMaxFileSize(10L * 1024 * 1024)
+            created.setOnInfoListener { _, what, _ ->
+                if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED || what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED)
+                    mediaScope.launch { automaticStop(stop()) }
+            }
+            created.setOutputFile(target.absolutePath)
+            created.prepare()
+            created.start()
+            Log.i(ChatVoiceLogTag, "voice recorder started profile=${profile.name}")
+            return created
+        } catch (error: Exception) {
+            runCatching { created.release() }
+            target.delete()
+            throw error
+        }
     }
     override suspend fun stop(): ChatVoiceDraft? = withContext(Dispatchers.Main.immediate) {
         val active = recorder ?: return@withContext null
         val target = file
         val amplitudeSnapshot = amplitudes.toList()
+        val draftOwner = owner
+        val draftConversationId = conversationId
         try {
             amplitudeJob?.cancel(); amplitudeJob = null
             val elapsedBeforeStop = (SystemClock.elapsedRealtime() - startedAt).coerceIn(1L, 300_000L)
@@ -196,7 +232,7 @@ class AndroidChatVoiceRecorder(
             val elapsedMilliseconds = (SystemClock.elapsedRealtime() - startedAt).coerceIn(1L, 300_000L).toInt()
             active.stop()
             runCatching { active.release() }.onFailure { logRecorderFailure("release", it) }
-            recorder = null; file = null; abandonFocus()
+            recorder = null; file = null; owner = null; conversationId = null; abandonFocus()
             if (target == null || !target.exists() || target.length() !in 1..(10L * 1024 * 1024)) { target?.delete(); null }
             else {
                 val measured = withContext(Dispatchers.IO) {
@@ -207,24 +243,38 @@ class AndroidChatVoiceRecorder(
                     }
                     duration to bytes.sha256()
                 }
-                ChatVoiceDraft(target.name, measured.first, target.length(), amplitudeSnapshot, owner, conversationId, measured.second)
+                ChatVoiceDraft(target.name, measured.first, target.length(), amplitudeSnapshot, draftOwner, draftConversationId, measured.second)
             }
         } catch (error: Exception) {
             logRecorderFailure("finalize", error)
-            amplitudeJob?.cancel(); amplitudeJob = null; runCatching { active.release() }; recorder = null; file = null; target?.delete(); abandonFocus(); null
+            amplitudeJob?.cancel(); amplitudeJob = null; runCatching { active.release() }
+            recorder = null; file = null; owner = null; conversationId = null; target?.delete(); abandonFocus(); null
         }
     }
-    override suspend fun cancel() = withContext(Dispatchers.Main.immediate) { amplitudeJob?.cancel(); amplitudeJob = null; runCatching { recorder?.stop() }; runCatching { recorder?.release() }; recorder = null; file?.delete(); file = null; abandonFocus() }
+    override suspend fun cancel() = withContext(Dispatchers.Main.immediate) {
+        amplitudeJob?.cancel(); amplitudeJob = null
+        runCatching { recorder?.stop() }; runCatching { recorder?.release() }
+        recorder = null; file?.delete(); file = null; owner = null; conversationId = null
+        mutableProgress.value = ChatRecordingProgress()
+        abandonFocus()
+    }
     override suspend fun discard(draft: ChatVoiceDraft) { store.deleteDraft(draft) }
+    private fun requestRecordingFocus(audio: AudioManager): Boolean =
+        requestFocus(audio, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE, AudioAttributes.USAGE_VOICE_COMMUNICATION) ||
+            requestFocus(audio, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT, AudioAttributes.USAGE_VOICE_COMMUNICATION)
     private fun requestFocus(audio: AudioManager, gain: Int, usage: Int): Boolean {
         val result = if (Build.VERSION.SDK_INT >= 26) {
             val request = AudioFocusRequest.Builder(gain).setOnAudioFocusChangeListener(legacyFocus).setAudioAttributes(AudioAttributes.Builder().setUsage(usage).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()).build()
-            focus = request; audio.requestAudioFocus(request)
+            val value = audio.requestAudioFocus(request)
+            if (value == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) focus = request
+            value
         } else {
             @Suppress("DEPRECATION")
             audio.requestAudioFocus(legacyFocus, AudioManager.STREAM_MUSIC, gain)
         }
-        return result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        if (!granted) focus = null
+        return granted
     }
     private fun abandonFocus() {
         val audio = context.getSystemService(AudioManager::class.java)

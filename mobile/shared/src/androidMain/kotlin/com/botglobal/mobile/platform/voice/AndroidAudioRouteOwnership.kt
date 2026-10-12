@@ -193,34 +193,38 @@ class AndroidAudioRouteOwnership(
 
     private fun cleanupPrivateLocked(lease: NativePrivateLease): AudioRouteCleanupResult {
         if (nativePrivateLease !== lease) return AudioRouteCleanupResult.Succeeded
-        var globalCertain = true
+        var cleanupAccepted = true
         if (lease.deviceAccepted) {
             runCatching {
                 if (audio.communicationDevice?.id == lease.earpieceId) {
                     audio.clearCommunicationDevice()
-                    if (audio.communicationDevice?.id == lease.earpieceId) globalCertain = false
+                    if (audio.communicationDevice?.id == lease.earpieceId) {
+                        Log.d(LogTag, "private communication-device cleanup pending")
+                    }
                 }
-            }.onFailure { globalCertain = false }
+            }.onFailure { cleanupAccepted = false }
         }
         if (lease.modeApplied) {
             runCatching {
                 if (audio.mode == AudioManager.MODE_IN_COMMUNICATION) {
                     audio.mode = AudioManager.MODE_NORMAL
-                    if (audio.mode == AudioManager.MODE_IN_COMMUNICATION) globalCertain = false
+                    if (audio.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                        Log.d(LogTag, "private mode cleanup pending")
+                    }
                 }
-            }.onFailure { globalCertain = false }
+            }.onFailure { cleanupAccepted = false }
         }
         if (lease.preferredAccepted) {
             runCatching {
                 if (!lease.player.setPreferredDevice(null)) {
-                    Log.d(LogTag, "private preferred-device cleanup rejected; global cleanup safe=$globalCertain")
+                    Log.d(LogTag, "private preferred-device cleanup rejected; global cleanup accepted=$cleanupAccepted")
                 }
             }.onFailure {
-                Log.d(LogTag, "private preferred-device cleanup failed; global cleanup safe=$globalCertain")
+                Log.d(LogTag, "private preferred-device cleanup failed; global cleanup accepted=$cleanupAccepted")
             }
         }
-        if (globalCertain) nativePrivateLease = null
-        return if (globalCertain) AudioRouteCleanupResult.Succeeded else AudioRouteCleanupResult.Unknown
+        if (cleanupAccepted) nativePrivateLease = null
+        return if (cleanupAccepted) AudioRouteCleanupResult.Succeeded else AudioRouteCleanupResult.Unknown
     }
 
     private fun supported() = enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
