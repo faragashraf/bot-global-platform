@@ -295,15 +295,36 @@ public sealed class CallSessionRegistryTests
         var now = DateTimeOffset.Parse("2026-10-09T09:00:00Z");
         var started = registry.Start("caller", Participant(callee), now, TimeSpan.FromSeconds(45));
 
-        Assert.Equal("call_offer_stale", Assert.Throws<InvalidOperationException>(() =>
-            registry.RequireIncoming("callee", started.Session.CallId, now.AddSeconds(6))).Message);
+        var stillIncoming = registry.RequireIncoming("callee", started.Session.CallId, now.AddSeconds(6));
+        Assert.Equal(started.Session.CallId, stillIncoming.Session.CallId);
+        Assert.False(registry.DeliveryStatus("caller", started.Session.CallId, now.AddSeconds(6)).Terminal);
 
-        var status = registry.DeliveryStatus("caller", started.Session.CallId, now.AddSeconds(6));
+        Assert.Equal("call_offer_stale", Assert.Throws<InvalidOperationException>(() =>
+            registry.RequireIncoming("callee", started.Session.CallId, now.AddSeconds(21))).Message);
+
+        var status = registry.DeliveryStatus("caller", started.Session.CallId, now.AddSeconds(21));
         Assert.True(status.Terminal);
         Assert.False(status.WasPresented);
         Assert.Equal("missed", status.TerminalReason);
         Assert.Equal(CallSessionRegistry.CallStatus.Cancelled, started.Session.Status);
-        Assert.Same(started.Session, Assert.Single(registry.Expire(now.AddSeconds(6))));
+        Assert.Same(started.Session, Assert.Single(registry.Expire(now.AddSeconds(21))));
+    }
+
+    [Fact]
+    public void Unpresented_offer_does_not_become_stale_after_only_five_seconds()
+    {
+        var registry = new CallSessionRegistry();
+        var caller = Identity("nqrb", "Caller");
+        var callee = Identity("nqrb", "Callee");
+        registry.Connected("caller", caller);
+        registry.Connected("callee", callee);
+        var now = DateTimeOffset.Parse("2026-10-09T09:00:00Z");
+        var started = registry.Start("caller", Participant(callee), now, TimeSpan.FromSeconds(45));
+
+        Assert.Empty(registry.Expire(now.AddSeconds(6)));
+        var incoming = registry.RequireIncoming("callee", started.Session.CallId, now.AddSeconds(6));
+        Assert.Equal(started.Session.CallId, incoming.Session.CallId);
+        Assert.Equal(CallSessionRegistry.CallStatus.Ringing, started.Session.Status);
     }
 
     [Fact]
@@ -319,7 +340,7 @@ public sealed class CallSessionRegistryTests
 
         registry.ConfirmIncomingReceipt("callee", started.Session.CallId, now.AddSeconds(1));
 
-        var incoming = registry.RequireIncoming("callee", started.Session.CallId, now.AddSeconds(6));
+        var incoming = registry.RequireIncoming("callee", started.Session.CallId, now.AddSeconds(21));
         Assert.Equal(started.Session.CallId, incoming.Session.CallId);
         Assert.Equal(CallSessionRegistry.CallStatus.Ringing, started.Session.Status);
         Assert.Equal("presented", started.Session.DeliveryState);

@@ -6,7 +6,7 @@ namespace BotGlobal.Calling.Realtime;
 
 public sealed class CallSessionRegistry
 {
-    private static readonly TimeSpan PresentationReceiptTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan PresentationReceiptTimeout = TimeSpan.FromSeconds(20);
     private readonly ConcurrentDictionary<string, ConnectedParticipant> connections = new(StringComparer.Ordinal);
     private readonly Dictionary<Guid, Session> sessions = [];
     private readonly HashSet<(string ApplicationKey, Guid MembershipId)> blockedMemberships = [];

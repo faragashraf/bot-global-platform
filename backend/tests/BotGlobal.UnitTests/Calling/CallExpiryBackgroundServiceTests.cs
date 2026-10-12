@@ -122,7 +122,8 @@ public sealed class CallExpiryBackgroundServiceTests
         registry.Connected("callee", callee);
         var started = registry.Start("caller", new CallingParticipantDescriptor(
             callee.MembershipId, "nqrb", callee.SubjectId, callee.DisplayName, true), now, TimeSpan.FromSeconds(45));
-        Assert.True(registry.DeliveryStatus("caller", started.Session.CallId, now.AddSeconds(6)).Terminal);
+        Assert.False(registry.DeliveryStatus("caller", started.Session.CallId, now.AddSeconds(6)).Terminal);
+        Assert.True(registry.DeliveryStatus("caller", started.Session.CallId, now.AddSeconds(21)).Terminal);
         registry.Disconnected("caller");
         registry.Disconnected("callee");
         var activity = new RecordingActivity();
@@ -136,7 +137,7 @@ public sealed class CallExpiryBackgroundServiceTests
             var worker = new CallExpiryBackgroundService(registry, null!, services.GetRequiredService<IServiceScopeFactory>(),
                 TimeProvider.System, NullLogger<CallExpiryBackgroundService>.Instance);
 
-            await worker.ProcessExpiredCallsAsync(now.AddSeconds(6), default);
+            await worker.ProcessExpiredCallsAsync(now.AddSeconds(21), default);
         }
 
         var finished = Assert.Single(activity.Finished);
