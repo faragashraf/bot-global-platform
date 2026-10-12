@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.sync.Mutex
@@ -235,6 +236,7 @@ class CallSessionController(
     private var failedCleanupJob: Job? = null
     private var failedCleanupOwner: CallOwner? = null
     private var platformCleanupOwner: CallOwner? = null
+    private var platformCleanupJob: Job? = null
     private var unreachedCallTimeoutJob: Job? = null
     private var receiptInFlight: CallId? = null
     private var confirmedPresentation: CallId? = null
@@ -1093,15 +1095,52 @@ class CallSessionController(
             platform.end(owner, reason, mediaCleanup)
         }.getOrDefault(CallCleanupResult.Unknown)
         operation.withLock {
-            if (cleanup == CallCleanupResult.Unknown) {
+            if (cleanup == CallCleanupResult.Unknown || mediaCleanup == CallCleanupResult.Unknown) {
                 if (platformCleanupOwner == null || platformCleanupOwner == owner) {
                     platformCleanupOwner = owner
+                    schedulePlatformCleanupRetry(owner, reason, mediaCleanup)
                 }
             } else if (platformCleanupOwner == owner) {
                 platformCleanupOwner = null
+                platformCleanupJob?.cancel()
+                platformCleanupJob = null
             }
         }
         return cleanup
+    }
+
+    private fun schedulePlatformCleanupRetry(
+        owner: CallOwner,
+        reason: CallTerminationReason,
+        mediaCleanup: CallCleanupResult,
+    ) {
+        if (platformCleanupJob?.isActive == true && platformCleanupOwner == owner) return
+        platformCleanupJob?.cancel()
+        platformCleanupJob = scope.launch {
+            repeat(PlatformCleanupRetryAttempts) {
+                delay(PlatformCleanupRetryDelayMillis)
+                if (operation.withLock { platformCleanupOwner != owner }) return@launch
+                val retriedMediaCleanup = if (mediaCleanup == CallCleanupResult.Unknown) {
+                    leaveMedia(owner, cleanupIdleOwner = true)
+                } else {
+                    mediaCleanup
+                }
+                val cleanup = runCatching {
+                    withTimeoutOrNull(PlatformCleanupRetryTimeoutMillis) {
+                        platform.end(owner, reason, retriedMediaCleanup)
+                    } ?: CallCleanupResult.Unknown
+                }.getOrDefault(CallCleanupResult.Unknown)
+                if (cleanup == CallCleanupResult.Succeeded && retriedMediaCleanup == CallCleanupResult.Succeeded) {
+                    operation.withLock {
+                        if (platformCleanupOwner == owner) {
+                            platformCleanupOwner = null
+                            platformCleanupJob = null
+                        }
+                    }
+                    return@launch
+                }
+            }
+        }
     }
 
     private companion object {
@@ -1115,5 +1154,8 @@ class CallSessionController(
             CallState.Ending,
         )
         private const val UnreachedCallTimeoutMillis = 5_000L
+        private const val PlatformCleanupRetryAttempts = 12
+        private const val PlatformCleanupRetryDelayMillis = 250L
+        private const val PlatformCleanupRetryTimeoutMillis = 750L
     }
 }

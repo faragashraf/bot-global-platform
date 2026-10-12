@@ -705,6 +705,39 @@ class CallSessionControllerTests {
         assertFalse(fixture.platform.targetedEndOwners.contains(CallOwner("owner-b")))
     }
 
+    @Test
+    fun delayed_platform_cleanup_is_retried_before_replacement_call() = runTest {
+        val owners = ArrayDeque(listOf(CallOwner("owner-a"), CallOwner("owner-b")))
+        val fixture = fixture(backgroundScope, ownerFactory = { owners.removeFirst() }, strictPlatform = true)
+        fixture.session.start(request())
+        fixture.platform.endResults.addAll(listOf(CallCleanupResult.Unknown, CallCleanupResult.Succeeded))
+
+        fixture.session.end(CallOwner("owner-a"), CallTerminationReason.Local)
+        advanceTimeBy(250)
+        runCurrent()
+
+        val next = assertIs<StartCallResult.Started>(fixture.session.start(request("member-b")))
+        assertEquals(CallId("call-2"), next.callId)
+        assertEquals("member-b", fixture.session.state.value.participant?.membershipId)
+    }
+
+    @Test
+    fun delayed_media_cleanup_is_retried_before_replacement_call() = runTest {
+        val owners = ArrayDeque(listOf(CallOwner("owner-a"), CallOwner("owner-b"), CallOwner("owner-c")))
+        val fixture = fixture(backgroundScope, ownerFactory = { owners.removeFirst() }, strictPlatform = true)
+        fixture.session.start(request())
+        fixture.voice.leaveFailures.add(IllegalStateException("native media cleanup pending"))
+
+        fixture.session.end(CallOwner("owner-a"), CallTerminationReason.Local)
+        assertEquals(StartCallResult.ActiveCallExists, fixture.session.start(request("member-b")))
+        advanceTimeBy(250)
+        runCurrent()
+
+        val next = assertIs<StartCallResult.Started>(fixture.session.start(request("member-b")))
+        assertEquals(CallId("call-2"), next.callId)
+        assertEquals(listOf(CallCleanupResult.Unknown, CallCleanupResult.Succeeded), fixture.platform.mediaCleanup)
+    }
+
     private fun fixture(
         scope: kotlinx.coroutines.CoroutineScope,
         nowEpochMillis: () -> Long = { 42L },
@@ -779,6 +812,7 @@ class CallSessionControllerTests {
         var recoveries = 0
         var leaveGate: CompletableDeferred<Unit>? = null
         var leaveFailure: Throwable? = null
+        val leaveFailures = ArrayDeque<Throwable?>()
         var currentGeneration = 0L
             private set
         val mutes = mutableListOf<Boolean>()
@@ -792,7 +826,8 @@ class CallSessionControllerTests {
             leaves++
             leaveGate?.await()
             leaveGate = null
-            leaveFailure?.let { throw it }
+            val failure = if (leaveFailures.isEmpty()) leaveFailure else leaveFailures.removeFirst()
+            failure?.let { throw it }
         }
         override suspend fun setMuted(muted: Boolean) { mutes += muted }
         override suspend fun signalingInterrupted() { interruptions++ }
@@ -831,6 +866,7 @@ class CallSessionControllerTests {
         var failStart = false
         var appliedRoute: CallAudioRoute? = null
         var endResult = CallCleanupResult.Succeeded
+        val endResults = ArrayDeque<CallCleanupResult>()
         val endReasons = mutableListOf<CallTerminationReason>()
         val ringbackEvents = mutableListOf<Boolean>()
         val targetedEndOwners = mutableListOf<CallOwner>()
@@ -858,7 +894,7 @@ class CallSessionControllerTests {
             targetedEndOwners += owner
             this.mediaCleanup += mediaCleanup
             end(reason)
-            return endResult
+            return if (endResults.isEmpty()) endResult else endResults.removeFirst()
         }
     }
 }

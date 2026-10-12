@@ -340,7 +340,7 @@ class AndroidCallPlatformLifecycle(
         reason: CallTerminationReason,
         mediaCleanup: CallCleanupResult,
     ): CallCleanupResult = nativeHandover.withLock {
-        val record = record(owner) ?: return CallCleanupResult.Unknown
+        val record = record(owner) ?: return CallCleanupResult.Succeeded
         record.mediaCleanup = mediaCleanup
         setRingback(owner, false)
         if (isPublished(owner)) incomingRingtone.stop()

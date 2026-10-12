@@ -65,6 +65,7 @@ class AndroidChatVoiceStore(context: Context) : ChatVoiceStore {
     override suspend fun readDraft(draft: ChatVoiceDraft): ByteArray? = synchronized(ChatDiskLock) {
         safeDraft(draft)?.takeIf { it.length() == draft.length && draft.length in 1..MaxVoiceBytes }?.readBytes()
             ?.takeIf { draft.sha256 == null || it.sha256() == draft.sha256 }
+            ?.takeIf(::isPlayableVoice)
     }
     override suspend fun inspectDraft(draft: ChatVoiceDraft): ChatDraftRead = withContext(Dispatchers.IO) {
         try { readDraft(draft)?.let { ChatDraftRead.Available(it, it.sha256()) } ?: ChatDraftRead.MissingOrCorrupt }
@@ -80,7 +81,8 @@ class AndroidChatVoiceStore(context: Context) : ChatVoiceStore {
     override suspend fun deleteDraft(draft: ChatVoiceDraft) { synchronized(ChatDiskLock) { safeDraft(draft)?.delete() } }
     override suspend fun storeVerified(scope: ChatAccountScope, transferId: String, expectedSha256: String,
         expectedLength: Long, content: ByteArray): StoredChatVoice? = synchronized(ChatDiskLock) {
-        if (content.size.toLong() != expectedLength || expectedLength !in 1..MaxVoiceBytes) return null
+        if (content.size.toLong() != expectedLength || expectedLength !in 1..MaxVoiceBytes ||
+            !isPlayableVoice(content)) return null
         val actual = content.sha256()
         if (!actual.equals(expectedSha256, ignoreCase = false)) return null
         val directory = accountDir(scope)
@@ -98,7 +100,9 @@ class AndroidChatVoiceStore(context: Context) : ChatVoiceStore {
         val indexFile = File(accountDir(scope), "voice-index.json")
         if (!indexFile.exists()) return null
         val entry = json.decodeFromString<Map<String, VoiceIndex>>(indexFile.readText()).values.firstOrNull { it.localKey == localKey } ?: return null
-        fileFor(scope, localKey)?.readBytes()?.takeIf { it.size.toLong() == entry.length && it.sha256() == entry.sha256 }
+        fileFor(scope, localKey)?.readBytes()?.takeIf {
+            it.size.toLong() == entry.length && it.sha256() == entry.sha256 && isPlayableVoice(it)
+        }
     }
     override suspend fun deleteAccount(scope: ChatAccountScope) { synchronized(ChatDiskLock) { accountDir(scope).deleteRecursively(); File(drafts, scope.safeKey()).deleteRecursively() } }
     internal fun draftFile(scope: ChatAccountScope, conversationId: String): File = File(draftDir(scope, conversationId), UUID.randomUUID().toString() + ".m4a")
@@ -116,6 +120,9 @@ class AndroidChatVoiceStore(context: Context) : ChatVoiceStore {
     @kotlinx.serialization.Serializable private data class VoiceIndex(val localKey: String, val length: Long, val sha256: String)
     private companion object { const val MaxVoiceBytes = 10L * 1024 * 1024 }
 }
+
+private fun isPlayableVoice(content: ByteArray): Boolean =
+    ChatVoiceDuration.milliseconds(content) != null
 
 fun interface ChatActiveCallGuard { fun isCallActive(): Boolean }
 fun interface ChatMicrophonePermission { fun isGranted(): Boolean }
