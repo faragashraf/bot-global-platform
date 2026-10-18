@@ -52,6 +52,13 @@ independently verifies those decisions and invariants before final acceptance.
 - Mobile: protect existing consumers of `mobile/shared` and shared Firebase/calling
   code. Keep product branding/configuration local; do not move product semantics into
   Shared without a demonstrated reusable boundary. Retain backward/update compatibility.
+- Firebase mobile scale readiness: project rule is "المطلوب قبل تجربة 30 ألف جهاز هو
+  تجهيز حصص Play Integrity وAnonymous Auth أكثر من القلق من الفاتورة". Before any
+  30,000-device Test or Production readiness claim, verify capacity for up to 20,000
+  concurrently online devices, staged onboarding, current Play Integrity/App Check and
+  Firebase Anonymous Auth limits, and any required quota-increase requests. Low estimated
+  cost, FCM no-cost status, build/test success or small-device E2E is not scale-readiness
+  evidence by itself.
 - Notifications: server-derived application context throughout audience, destinations,
   delivery and summaries. ENPO uses ENPO's provider; NQRB uses NQRB's; FamilyGames/LAMMA
   uses its configured provider. No fallback across applications. Preserve bounded retry,
