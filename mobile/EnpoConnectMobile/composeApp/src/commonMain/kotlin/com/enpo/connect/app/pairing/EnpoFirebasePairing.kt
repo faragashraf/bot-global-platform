@@ -16,14 +16,64 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 
+@Serializable
+data class EnpoFirebaseRuntimeIdentity(val projectId: String, val appId: String) {
+    fun canClaimUnboundInstallation(hasIdentity: Boolean, hasAssociation: Boolean): Boolean =
+        this == EnpoFirebaseRuntimeIdentity(
+            EnpoFirebaseConfiguration.TestProject,
+            EnpoFirebaseConfiguration.TestApp,
+        ) || !hasIdentity && !hasAssociation
+}
+
 /** Product-local deployment allowlist. Production stays disabled until separately approved. */
-data class EnpoFirebaseConfiguration(val environment: String, val projectId: String, val appId: String, val packageName: String) {
-    val isApproved: Boolean get() = environment == "test" && projectId == TestProject &&
-        appId == TestApp && packageName == "com.enpo.connect.test"
+data class EnpoFirebaseConfiguration(
+    val environment: String,
+    val projectId: String,
+    val appId: String,
+    val packageName: String,
+    val emulatorHost: String? = null,
+    val activeIdentity: EnpoFirebaseRuntimeIdentity? = null,
+) {
+    val requestedIdentity: EnpoFirebaseRuntimeIdentity? get() =
+        EnpoFirebaseRuntimeIdentity(projectId, appId).takeIf { isHostedTest || isLocalEmulator }
+    val isHostedTest: Boolean get() = environment == "test" && projectId == TestProject &&
+        appId == TestApp && packageName == TestPackage && emulatorHost == null
+    val isLocalEmulator: Boolean get() = environment == "test" && projectId == EmulatorProject &&
+        appId == EmulatorApp && packageName == TestPackage && isBoundedEmulatorHost(emulatorHost)
+    val isApproved: Boolean get() = requestedIdentity != null && requestedIdentity == activeIdentity
 
     companion object {
         const val TestProject = "enpo-connect-ac95e"
         const val TestApp = "1:1050239113874:android:9c956c25b2ee6368ee644b"
+        const val TestPackage = "com.enpo.connect.test"
+        const val EmulatorProject = "demo-enpo-connect-test"
+        const val EmulatorApp = "demo-android-app"
+
+        fun resolve(
+            environment: String,
+            defaultProjectId: String,
+            defaultAppId: String,
+            packageName: String,
+            debug: Boolean,
+            emulatorEnabled: Boolean,
+            emulatorHost: String,
+        ): EnpoFirebaseConfiguration = when {
+            !emulatorEnabled -> EnpoFirebaseConfiguration(
+                environment, defaultProjectId, defaultAppId, packageName,
+            )
+            debug && isBoundedEmulatorHost(emulatorHost) -> EnpoFirebaseConfiguration(
+                "test", EmulatorProject, EmulatorApp, packageName, emulatorHost,
+            )
+            else -> EnpoFirebaseConfiguration(environment, "", "", packageName)
+        }
+
+        fun isBoundedEmulatorHost(host: String?): Boolean = host != null && host.length in 1..253 &&
+            host.none { it == '/' || it == ':' || it == '@' || it.isWhitespace() } &&
+            host.split('.').all { label ->
+                fun Char.isAsciiLetterOrDigit() = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
+                label.length in 1..63 && label.first().isAsciiLetterOrDigit() &&
+                    label.last().isAsciiLetterOrDigit() && label.all { it.isAsciiLetterOrDigit() || it == '-' }
+            }
     }
 }
 

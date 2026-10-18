@@ -13,10 +13,12 @@ import com.enpo.connect.app.pairing.EnpoFirebaseConfiguration
 import com.enpo.connect.app.pairing.EnpoFirebaseIdentity
 import com.enpo.connect.app.pairing.EnpoFirebasePairing
 import com.enpo.connect.app.pairing.EnpoFirebasePrincipal
+import com.enpo.connect.app.pairing.EnpoFirebaseRuntimeIdentity
 import com.enpo.connect.app.pairing.EnpoSingleFlightFirebasePrincipal
 import com.enpo.connect.app.pairing.EnpoPairingDeviceInfo
 import com.google.android.gms.tasks.Task
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
 import com.google.firebase.auth.FirebaseAuth
@@ -38,29 +40,47 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-/** No credentials, server selectors, debug providers or emulator overrides are accepted here. */
+private const val EnpoFirebaseEmulatorAppName = "enpo-connect-local-emulator"
+private const val EnpoFirebaseEmulatorSdkApplicationId = "1:000000000000:android:0000000000000000000000"
+private const val EnpoFirebaseEmulatorSdkApiKey = "A00000000000000000000000000000000000000"
+private const val EnpoFirebaseAuthEmulatorPort = 9099
+private const val EnpoFirebaseFunctionsEmulatorPort = 5001
+
+/** Hosted Test is the default. Local emulators require an explicit Debug-only build opt-in. */
 fun createEnpoFirebasePairing(context: Context, applicationScope: CoroutineScope): EnpoFirebasePairing {
-    val app = FirebaseApp.getInstance()
-    val configuration = EnpoFirebaseConfiguration(
+    val defaultApp = FirebaseApp.getInstance()
+    val requested = EnpoFirebaseConfiguration.resolve(
         BuildConfig.FIREBASE_ENVIRONMENT,
-        app.options.projectId.orEmpty(),
-        app.options.applicationId,
+        defaultApp.options.projectId.orEmpty(),
+        defaultApp.options.applicationId,
         context.packageName,
+        BuildConfig.DEBUG,
+        BuildConfig.DEBUG && BuildConfig.FIREBASE_EMULATOR_ENABLED,
+        if (BuildConfig.DEBUG) BuildConfig.FIREBASE_EMULATOR_HOST else "",
     )
-    val auth = FirebaseAuth.getInstance(app)
     val vault = AndroidEnpoFirebaseVault(context)
+    val configuration = requested.copy(
+        activeIdentity = requested.requestedIdentity?.let(vault::activate),
+    )
+    val app = if (configuration.isLocalEmulator) firebaseEmulatorApp(context) else defaultApp
+    val auth = FirebaseAuth.getInstance(app)
+    val functions = FirebaseFunctions.getInstance(app, "europe-west1")
+    if (configuration.isApproved && configuration.isLocalEmulator) {
+        val host = checkNotNull(configuration.emulatorHost)
+        auth.useEmulator(host, EnpoFirebaseAuthEmulatorPort)
+        functions.useEmulator(host, EnpoFirebaseFunctionsEmulatorPort)
+    }
     // Created on first access, with durable readback, before any anonymous auth or claim.
     // Signing out a restored SDK user on a fresh installation keeps UID and install lifetimes aligned.
     var localIdentity: EnpoFirebaseIdentity? = null
     val identity: suspend () -> EnpoFirebaseIdentity = {
         localIdentity ?: vault.identity { auth.signOut() }.also { localIdentity = it }
     }
-    if (configuration.isApproved) {
+    if (configuration.isApproved && configuration.isHostedTest) {
         FirebaseAppCheck.getInstance(app).installAppCheckProviderFactory(
             PlayIntegrityAppCheckProviderFactory.getInstance(),
         )
     }
-    val functions = FirebaseFunctions.getInstance(app, "europe-west1")
     return EnpoFirebasePairing(
         configuration = configuration,
         identity = identity,
@@ -110,13 +130,59 @@ fun createEnpoFirebasePairing(context: Context, applicationScope: CoroutineScope
     )
 }
 
+private fun firebaseEmulatorApp(context: Context): FirebaseApp {
+    val existing = try {
+        FirebaseApp.getInstance(EnpoFirebaseEmulatorAppName)
+    } catch (_: IllegalStateException) {
+        null
+    }
+    val app = existing ?: checkNotNull(FirebaseApp.initializeApp(
+        context,
+        FirebaseOptions.Builder()
+            .setProjectId(EnpoFirebaseConfiguration.EmulatorProject)
+            // Firebase Functions asks IID for optional context before using its emulator.
+            // These isolated, non-cloud identifiers satisfy SDK format checks only; the
+            // durable/runtime trust identity remains EnpoFirebaseConfiguration.EmulatorApp.
+            .setApplicationId(EnpoFirebaseEmulatorSdkApplicationId)
+            .setApiKey(EnpoFirebaseEmulatorSdkApiKey)
+            .build(),
+        EnpoFirebaseEmulatorAppName,
+    ))
+    check(app.options.projectId == EnpoFirebaseConfiguration.EmulatorProject)
+    check(app.options.applicationId == EnpoFirebaseEmulatorSdkApplicationId)
+    check(app.options.apiKey == EnpoFirebaseEmulatorSdkApiKey)
+    return app
+}
+
 /** Separate Keystore key and atomic no-backup files; legacy preferences are never opened. */
 internal class AndroidEnpoFirebaseVault(context: Context) : EnpoFirebaseAssociationVault {
     private val directory = context.noBackupFilesDir
     private val identityFile = AtomicFile(File(directory, "enpo_firebase_identity_v1.json"))
+    private val runtimeIdentityFile = AtomicFile(File(directory, "enpo_firebase_runtime_identity_v1.json"))
     private val associationFile = AtomicFile(File(directory, "enpo_firebase_association_v1.bin"))
     private val aad = "enpo-firebase-association-v1:${context.packageName}".encodeToByteArray()
     private val alias = "${context.packageName}.firebase-association.v1"
+
+    /** A project/app identity is sticky for this installation; switching modes needs a data clear. */
+    fun activate(requested: EnpoFirebaseRuntimeIdentity): EnpoFirebaseRuntimeIdentity? = try {
+        if (exists(runtimeIdentityFile)) {
+            Json.decodeFromString<EnpoFirebaseRuntimeIdentity>(runtimeIdentityFile.readFully().decodeToString())
+                .takeIf { it == requested }
+        } else {
+            if (!requested.canClaimUnboundInstallation(
+                    hasIdentity = exists(identityFile),
+                    hasAssociation = exists(associationFile),
+                )) {
+                null
+            } else {
+                write(runtimeIdentityFile, Json.encodeToString(requested).encodeToByteArray())
+                Json.decodeFromString<EnpoFirebaseRuntimeIdentity>(runtimeIdentityFile.readFully().decodeToString())
+                    .takeIf { it == requested }
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
 
     fun identity(onNewInstallation: () -> Unit): EnpoFirebaseIdentity {
         if (exists(identityFile)) {

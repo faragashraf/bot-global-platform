@@ -61,13 +61,60 @@ Production/release builds fail closed because no separate Production project/app
 approved. A newly supplied release JSON alone does not enable Production. Debug is
 a distinct Android package and does not upgrade the existing `com.enpo.connect` app.
 
-Play Integrity App Check is installed before Auth/callable use. There is no debug
-provider, debug token or emulator override. The actual Functions source requires App
-Check for hosted Test as well as Production. Test needs working anonymous Auth and
-approved Play Integrity provisioning for the Test app/signing/install path. The parent's
+Play Integrity App Check is installed before hosted Auth/callable use. There is no App
+Check debug provider or debug token. The actual Functions source requires App Check for
+hosted Test as well as Production. Test needs working anonymous Auth and approved Play
+Integrity provisioning for the Test app/signing/install path. The parent's
 read-only Firebase console check showed Auth at **Get started** and Functions requiring
 Blaze; a callable GET returned HTTP 404. These observations do not establish successful
 callable execution. No cloud configuration, deployment or billing changes were made.
+
+### Debug-only local emulator opt-in
+
+Hosted Test remains the Debug default. Local Auth and Functions emulators are selected
+only when a Debug build explicitly supplies both settings:
+
+```sh
+cd /Users/ashraffarag/Repo/bot-global-platform/mobile
+./gradlew :EnpoConnectMobile:androidApp:assembleDebug \
+  -PenpoFirebaseEmulatorEnabled=true \
+  -PenpoFirebaseEmulatorHost=127.0.0.1 \
+  --console=plain --no-configuration-cache
+```
+
+The equivalent environment variables are `ENPO_FIREBASE_EMULATOR_ENABLED=true` and
+`ENPO_FIREBASE_EMULATOR_HOST=127.0.0.1`. The host is bounded to 253 characters and DNS/
+IPv4-style labels; schemes, paths, credentials, whitespace and ports are rejected. Auth
+always uses port `9099`. Functions always uses region `europe-west1` and port `5001`.
+
+The local runtime is a named secondary Firebase app, `enpo-connect-local-emulator`, with
+project `demo-enpo-connect-test` and app id `demo-android-app`. It does not replace the
+hosted default app and does not connect pairing to the Bot Global application server. The
+Android SDK app uses isolated, non-cloud placeholder metadata with valid Firebase formatting
+because the Functions client validates SDK metadata before contacting its local emulator.
+Those placeholders are not accepted as the pairing trust identity and do not replace the
+persisted `demo-enpo-connect-test` / `demo-android-app` logical identity.
+The Functions emulator has App Check enforcement disabled, so local mode skips App Check;
+it never installs an App Check debug provider or accepts a debug token. Release builds
+compile `FIREBASE_EMULATOR_ENABLED=false` and a blank host, and runtime selection also
+requires `BuildConfig.DEBUG`.
+
+For a USB-connected physical device, reverse both fixed ports before starting the app:
+
+```sh
+adb reverse tcp:9099 tcp:9099
+adb reverse tcp:5001 tcp:5001
+```
+
+Then use `127.0.0.1` as the bounded host. Start the Auth and Functions emulators under
+the `demo-enpo-connect-test` project in the Connect Firebase workspace; this repository
+does not start, deploy or mutate them. The app atomically persists the active Firebase
+project/app identity in no-backup storage. Changing between hosted Test and local emulator
+on the same installation fails closed before anonymous Auth or callable traffic. An
+intentional mode change therefore requires clearing the Debug app's data or reinstalling
+it; never repair the binding by editing files or a database. When upgrading an installation
+created before the runtime-identity file existed, any existing Firebase installation identity
+or association is treated as hosted Test state and cannot be claimed by the emulator.
 
 Firebase dependency versions are product-local; shared/NQRB dependencies were not
 edited. References: [Android SDK release notes](https://firebase.google.com/support/release-notes/android)
@@ -89,32 +136,48 @@ cd /Users/ashraffarag/Repo/bot-global-platform/mobile
 ```
 
 `--no-configuration-cache` is required because existing verification tasks are
-incompatible with configuration caching. Final normal Gradle validation passed
-**107 tests, 0 failed, 0 errors, 0 skipped**, including 33 new migration tests;
-`assembleDebug` passed. Six deterministic coroutine regressions cover authentication waiter
+incompatible with configuration caching. Final local Gradle validation passed
+**113 tests, 0 failed, 0 errors, 0 skipped**, including the runtime-identity migration
+regression; `assembleDebug` passed. Six deterministic coroutine regressions cover authentication waiter
 cancellation/re-entry, concurrent waiters, late completion, failure cleanup/retry and
 propagated cancellation. Existing Kotlin/deprecation warnings remain outside this
-change. The final Gradle build log is `/tmp/enpo-firebase-final-build.log`.
+change.
 
 The parent installed `com.enpo.connect.test` **1.0.3 (build 5)** on a Samsung A21s;
 startup had no crash. The user manually scanned an actual fresh Postal Test QR: the
 app accepted its format, then displayed **service rejected request**. No association
-file was saved and the server was not paired. This is startup/scan evidence only;
-full pairing, App Check and push E2E are **not accepted**. V1 unpair remains unavailable.
+file was saved and the server was not paired. That hosted Test attempt is startup/scan
+evidence only; it does not establish hosted pairing, Play Integrity/App Check or cloud
+push delivery.
+
+The subsequent debug-only local-emulator E2E completed on the same Samsung A21s with
+USB port reversal for Auth `9099` and Functions `5001`. The user scanned a fresh QR and
+the app displayed **device paired successfully**. The Functions emulator completed both
+`claimConnectPairingV1` and `updateConnectPushTokenV1`; callable verification reported
+Auth and App Check as valid, the Firestore challenge was consumed, and the active
+association retained the Firebase UID, stable device ID and installation ID. This accepts
+the physical-device local pairing and push-token registration path. It does not establish
+cloud FCM delivery or hosted Play Integrity/App Check. V1 unpair remains unavailable.
 
 Independent Critiques of the pre-correction delta returned FAIL with one P1:
 caller cancellation could release the pairing lock while SDK sign-in continued.
 The application-owned authentication wrapper addresses that finding in source and
-regression tests; a new independent review of the corrected delta remains required.
-No production enablement follows from build, startup or source validation.
+regression tests. Final independent V4 Critiques returned PASS for the exact 13-file
+committed diff with zero P0/P1/P2 findings (evidence `80ff76fe-0c16-4eef-8a3f-762c959e16d2`,
+reviewer session `01a14f72-2cbd-7f92-8f70-5d44bfdd20a0`). No production enablement follows from build,
+startup, source validation or that review.
 
-## Approved baseline
+## Local integration checkpoint
 
-Branch: `feat/enpo-firebase-pairing`.
-Starting and retained HEAD: `df0a16b07839a7e5fc377de56983bf00798401e0`.
-The correction starts from 13 approved staged ENPO paths, with staged binary diff
-SHA-256 `0ace2148628d98b036995eea438c8826deec1205cfbe07bad469c1e0db8630fc`.
-The parent prepares the final 13 ENPO paths in the index for exact-state review;
-all new changes remain uncommitted. No new commit, merge, push, Firebase deployment,
-billing change or backend/NQRB/shared source change was performed. Device installation
-and the user's live scan were separately authorized and verified by the parent.
+The accepted mobile delta was integrated locally into `main` at
+`92363141f5fba26ac441a7c7e7df6c221c9395de` through commits `e236d7b` and `9236314`.
+The exact 13-path committed binary diff from its local base has SHA-256
+`81ea2077af536607d7521e0da9534144b785f0e497a917c3cf91b5b08780022a`.
+This checkpoint was not pushed or deployed and made no Firebase billing, provider,
+backend, NQRB or shared-source change.
+
+The physical-device local-emulator E2E checkpoint is complete. Hosted Test pairing still
+needs working anonymous Auth, deployed callable Functions and approved Play Integrity/
+App Check provisioning. Cloud FCM delivery also remains unproven. Source tests, desktop
+tests, APK assembly and local emulator evidence do not substitute for those hosted-cloud
+checks.

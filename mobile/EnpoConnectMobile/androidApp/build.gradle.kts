@@ -6,6 +6,14 @@ import groovy.json.JsonSlurper
 
 fun String.asBuildConfigString(): String = "\"${replace("\\", "\\\\").replace("\"", "\\\"")}\""
 
+fun String.isBoundedFirebaseEmulatorHost(): Boolean = length in 1..253 &&
+    !contains(Regex("[/:@\\s]")) &&
+    split('.').all { label ->
+        fun Char.isAsciiLetterOrDigit() = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
+        label.length in 1..63 && label.first().isAsciiLetterOrDigit() && label.last().isAsciiLetterOrDigit() &&
+            label.all { it.isAsciiLetterOrDigit() || it == '-' }
+    }
+
 fun File.sha256(): String = MessageDigest.getInstance("SHA-256")
     .digest(readBytes())
     .joinToString("") { byte -> "%02x".format(byte) }
@@ -14,6 +22,21 @@ val enpoProductionPublicBaseUrl = "https://api.botglobalservice.com"
 val enpoDebugPublicBaseUrl = providers.gradleProperty("enpoDebugPublicBaseUrl")
     .orElse(providers.environmentVariable("ENPO_DEBUG_PUBLIC_BASE_URL"))
     .getOrElse(enpoProductionPublicBaseUrl)
+val enpoFirebaseEmulatorEnabledText = providers.gradleProperty("enpoFirebaseEmulatorEnabled")
+    .orElse(providers.environmentVariable("ENPO_FIREBASE_EMULATOR_ENABLED"))
+    .getOrElse("false")
+val enpoFirebaseEmulatorEnabled = enpoFirebaseEmulatorEnabledText.toBooleanStrictOrNull()
+    ?: error("ENPO Firebase emulator enablement must be exactly true or false.")
+val enpoFirebaseEmulatorHost = providers.gradleProperty("enpoFirebaseEmulatorHost")
+    .orElse(providers.environmentVariable("ENPO_FIREBASE_EMULATOR_HOST"))
+    .getOrElse("")
+
+check(!enpoFirebaseEmulatorEnabled || enpoFirebaseEmulatorHost.isBoundedFirebaseEmulatorHost()) {
+    "ENPO Firebase emulator requires a bounded host without a scheme, path, credentials or port."
+}
+check(enpoFirebaseEmulatorEnabled || enpoFirebaseEmulatorHost.isEmpty()) {
+    "ENPO Firebase emulator host requires explicit emulator enablement."
+}
 
 val legacySigningFile = file(
     System.getProperty("user.home") + "/.android/enpo-connect/signing.properties",
@@ -83,12 +106,16 @@ android {
         getByName("debug") {
             applicationIdSuffix = ".test"
             buildConfigField("String", "FIREBASE_ENVIRONMENT", "test".asBuildConfigString())
+            buildConfigField("boolean", "FIREBASE_EMULATOR_ENABLED", enpoFirebaseEmulatorEnabled.toString())
+            buildConfigField("String", "FIREBASE_EMULATOR_HOST", enpoFirebaseEmulatorHost.asBuildConfigString())
             manifestPlaceholders["usesCleartextTraffic"] = "true"
             buildConfigField("String", "PUBLIC_BASE_URL", enpoDebugPublicBaseUrl.asBuildConfigString())
             buildConfigField("String", "NETWORK_ENVIRONMENT", "development".asBuildConfigString())
         }
         getByName("release") {
             buildConfigField("String", "FIREBASE_ENVIRONMENT", "production".asBuildConfigString())
+            buildConfigField("boolean", "FIREBASE_EMULATOR_ENABLED", "false")
+            buildConfigField("String", "FIREBASE_EMULATOR_HOST", "".asBuildConfigString())
             isMinifyEnabled = false
             manifestPlaceholders["usesCleartextTraffic"] = "false"
             buildConfigField("String", "PUBLIC_BASE_URL", enpoProductionPublicBaseUrl.asBuildConfigString())

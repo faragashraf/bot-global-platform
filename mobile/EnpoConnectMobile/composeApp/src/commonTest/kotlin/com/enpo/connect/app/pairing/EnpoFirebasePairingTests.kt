@@ -32,6 +32,100 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class EnpoFirebasePairingTests {
+    @Test fun hostedTestIsTheDefaultAndRequiresItsPersistedIdentity() {
+        val requested = EnpoFirebaseConfiguration.resolve(
+            "test",
+            EnpoFirebaseConfiguration.TestProject,
+            EnpoFirebaseConfiguration.TestApp,
+            EnpoFirebaseConfiguration.TestPackage,
+            debug = true,
+            emulatorEnabled = false,
+            emulatorHost = "",
+        )
+        assertTrue(requested.isHostedTest)
+        assertFalse(requested.isLocalEmulator)
+        assertFalse(requested.isApproved)
+        assertTrue(requested.copy(activeIdentity = requested.requestedIdentity).isApproved)
+    }
+
+    @Test fun emulatorRequiresExplicitDebugOptInBoundedHostAndEmulatorIdentity() {
+        val requested = EnpoFirebaseConfiguration.resolve(
+            "test",
+            EnpoFirebaseConfiguration.TestProject,
+            EnpoFirebaseConfiguration.TestApp,
+            EnpoFirebaseConfiguration.TestPackage,
+            debug = true,
+            emulatorEnabled = true,
+            emulatorHost = "127.0.0.1",
+        )
+        assertTrue(requested.isLocalEmulator)
+        assertEquals(EnpoFirebaseConfiguration.EmulatorProject, requested.projectId)
+        assertEquals(EnpoFirebaseConfiguration.EmulatorApp, requested.appId)
+        assertEquals("127.0.0.1", requested.emulatorHost)
+        assertTrue(requested.copy(activeIdentity = requested.requestedIdentity).isApproved)
+    }
+
+    @Test fun unboundLegacyIdentityStateRemainsHostedAndCannotMigrateToEmulator() {
+        val hosted = EnpoFirebaseRuntimeIdentity(
+            EnpoFirebaseConfiguration.TestProject,
+            EnpoFirebaseConfiguration.TestApp,
+        )
+        val emulator = EnpoFirebaseRuntimeIdentity(
+            EnpoFirebaseConfiguration.EmulatorProject,
+            EnpoFirebaseConfiguration.EmulatorApp,
+        )
+        assertTrue(hosted.canClaimUnboundInstallation(hasIdentity = true, hasAssociation = false))
+        assertTrue(hosted.canClaimUnboundInstallation(hasIdentity = false, hasAssociation = true))
+        assertFalse(emulator.canClaimUnboundInstallation(hasIdentity = true, hasAssociation = false))
+        assertFalse(emulator.canClaimUnboundInstallation(hasIdentity = false, hasAssociation = true))
+        assertTrue(emulator.canClaimUnboundInstallation(hasIdentity = false, hasAssociation = false))
+    }
+
+    @Test fun emulatorFailsClosedOutsideDebugAndForUnboundedHosts() {
+        val invalidHosts = listOf("", "http://127.0.0.1", "127.0.0.1:9099", "user@host", "host/path",
+            "host name", "-host", "host-", "a".repeat(64) + ".test", "a".repeat(254))
+        invalidHosts.forEach { host ->
+            assertFalse(EnpoFirebaseConfiguration.isBoundedEmulatorHost(host), host)
+            val requested = EnpoFirebaseConfiguration.resolve(
+                "test", EnpoFirebaseConfiguration.TestProject, EnpoFirebaseConfiguration.TestApp,
+                EnpoFirebaseConfiguration.TestPackage, debug = true, emulatorEnabled = true, emulatorHost = host,
+            )
+            assertFalse(requested.copy(activeIdentity = requested.requestedIdentity).isApproved, host)
+        }
+        val release = EnpoFirebaseConfiguration.resolve(
+            "production", "production-project", "production-app", "com.enpo.connect",
+            debug = false, emulatorEnabled = true, emulatorHost = "127.0.0.1",
+        )
+        assertFalse(release.isLocalEmulator)
+        assertFalse(release.copy(activeIdentity = release.requestedIdentity).isApproved)
+    }
+
+    @Test fun persistedProjectOrAppMismatchBlocksAuthenticationAndCalls() = runTest {
+        val emulator = EnpoFirebaseConfiguration(
+            "test",
+            EnpoFirebaseConfiguration.EmulatorProject,
+            EnpoFirebaseConfiguration.EmulatorApp,
+            EnpoFirebaseConfiguration.TestPackage,
+            "127.0.0.1",
+            HostedIdentity,
+        )
+        val f = Fixture(emulator)
+        assertEquals(EnpoPairingError.ServerUnavailable, f.service.pair(Qr))
+        assertEquals(EnpoDeviceBootstrapResult.CredentialUnreadable, f.service.inspect())
+        assertEquals(0, f.authCalls)
+        assertTrue(f.calls.isEmpty())
+    }
+
+    @Test fun productionProjectAndAppIdentityRemainDisabled() {
+        val production = EnpoFirebaseConfiguration(
+            "production", "enpo-production", "production-app", "com.enpo.connect",
+            activeIdentity = EnpoFirebaseRuntimeIdentity("enpo-production", "production-app"),
+        )
+        assertFalse(production.isHostedTest)
+        assertFalse(production.isLocalEmulator)
+        assertFalse(production.isApproved)
+    }
+
     @Test fun strictQrRejectsLegacyUrlsWhitespaceUppercaseAndNoncanonicalSecret() {
         assertTrue(EnpoFirebaseQrContract.accepts(Qr, "test"))
         val invalid = listOf("opaque_legacy_abcdefghijklmnop", "https://example.com/$Qr", " $Qr", "$Qr\n",
@@ -458,7 +552,17 @@ class EnpoFirebasePairingTests {
     }
 
     private companion object {
-        val Config = EnpoFirebaseConfiguration("test", EnpoFirebaseConfiguration.TestProject, EnpoFirebaseConfiguration.TestApp, "com.enpo.connect.test")
+        val HostedIdentity = EnpoFirebaseRuntimeIdentity(
+            EnpoFirebaseConfiguration.TestProject,
+            EnpoFirebaseConfiguration.TestApp,
+        )
+        val Config = EnpoFirebaseConfiguration(
+            "test",
+            EnpoFirebaseConfiguration.TestProject,
+            EnpoFirebaseConfiguration.TestApp,
+            EnpoFirebaseConfiguration.TestPackage,
+            activeIdentity = HostedIdentity,
+        )
         val Identity = EnpoFirebaseIdentity("01234567-abcd-1234-abcd-0123456789ab", "12345678-abcd-1234-abcd-0123456789ab")
         val Qr = "enc2p1:test:01234567-abcd-1234-abcd-0123456789ab." + "A".repeat(43)
         val Response: Map<String, Any?> = mapOf("status" to "completed", "associationId" to "A".repeat(43),
