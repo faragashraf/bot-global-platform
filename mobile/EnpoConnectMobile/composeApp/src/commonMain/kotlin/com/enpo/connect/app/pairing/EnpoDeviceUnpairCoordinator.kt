@@ -33,12 +33,18 @@ class EnpoDeviceUnpairCoordinator(
     private val credentialVault: MobileDeviceCredentialVault,
     private val clearLocalData: suspend () -> Unit = {},
     private val blockNotifications: suspend () -> Unit = {},
+    private val firebaseInstallation: Boolean = false,
 ) {
     private val operation = Mutex()
     private val mutableState = MutableStateFlow<EnpoDeviceUnpairState>(EnpoDeviceUnpairState.Idle)
     val state: StateFlow<EnpoDeviceUnpairState> = mutableState.asStateFlow()
 
     suspend fun unpair(): EnpoDeviceUnpairState {
+        if (firebaseInstallation) {
+            // Firebase V1 does not define association revocation. Preserve state and fail closed.
+            mutableState.value = EnpoDeviceUnpairState.ServiceUnavailable
+            return mutableState.value
+        }
         if (!operation.tryLock()) return mutableState.value
         try {
             val credential = try {

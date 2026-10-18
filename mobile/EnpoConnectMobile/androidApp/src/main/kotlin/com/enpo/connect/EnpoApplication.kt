@@ -1,26 +1,24 @@
 package com.enpo.connect
 
 import android.app.Application
-import android.app.NotificationManager
 import com.botglobal.mobile.platform.networking.NetworkEnvironment
-import com.botglobal.mobile.platform.networking.createNetworkClient
 import com.botglobal.mobile.platform.notifications.AndroidDeviceCredentialStorageConfig
 import com.botglobal.mobile.platform.notifications.AndroidPreferenceNotificationInbox
 import com.botglobal.mobile.platform.notifications.AndroidSecureMobileDeviceCredentialVault
-import com.botglobal.mobile.platform.notifications.MobileDeviceCredentialAvailability
 import com.botglobal.mobile.platform.notifications.PushRegistrationController
 import com.botglobal.mobile.platform.notifications.SemanticPushMessageHandler
 import com.botglobal.mobile.platform.notifications.firebase.AndroidFirebaseMessagingRuntime
 import com.botglobal.mobile.platform.notifications.firebase.FirebaseMessagingRuntimeOwner
 import com.botglobal.mobile.platform.preferences.AndroidPreferenceStore
 import com.enpo.connect.app.network.EnpoNetworkConfiguration
-import com.enpo.connect.app.network.EnpoPushRegistrationApi
 import com.enpo.connect.app.notifications.EnpoNotificationContract
 import com.enpo.connect.app.notifications.EnpoPairedPushGate
-import com.enpo.connect.app.network.EnpoDeviceUnpairApi
+import com.enpo.connect.app.pairing.EnpoDeviceUnpairClient
+import com.enpo.connect.app.pairing.EnpoDeviceUnpairResponse
 import com.enpo.connect.app.pairing.EnpoDeviceUnpairCoordinator
+import com.enpo.connect.app.pairing.EnpoFirebasePairing
+import com.enpo.connect.app.state.EnpoDeviceBootstrapResult
 import com.enpo.connect.app.state.EnpoLegacyStorageCompatibility
-import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -44,7 +42,8 @@ class EnpoApplication : Application(), FirebaseMessagingRuntimeOwner {
     lateinit var unpairCoordinator: EnpoDeviceUnpairCoordinator
         private set
 
-    private lateinit var pushHttpClient: HttpClient
+    lateinit var firebasePairing: EnpoFirebasePairing
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -74,12 +73,7 @@ class EnpoApplication : Application(), FirebaseMessagingRuntimeOwner {
                 NetworkEnvironment.Development
             },
         )
-        pushHttpClient = createNetworkClient(networkConfiguration.clientConfiguration)
-        val registration = EnpoPushRegistrationApi(
-            pushHttpClient,
-            networkConfiguration,
-            credentialVault,
-        )
+        firebasePairing = createEnpoFirebasePairing(this, applicationScope)
         pairedPushGate = EnpoPairedPushGate(
             preferences = preferences,
             credentialVault = credentialVault,
@@ -88,36 +82,25 @@ class EnpoApplication : Application(), FirebaseMessagingRuntimeOwner {
                 inbox = notificationInbox,
                 presenter = EnpoAndroidNotificationPresenter(this, preferences),
             ),
+            firebasePaired = { firebasePairing.inspect() == EnpoDeviceBootstrapResult.FirebaseAssociationAvailable },
         )
         firebaseMessagingRuntime = AndroidFirebaseMessagingRuntime(
             context = this,
-            registrationController = PushRegistrationController(registration),
+            registrationController = PushRegistrationController(firebasePairing),
             messageHandler = pairedPushGate,
         )
         unpairCoordinator = EnpoDeviceUnpairCoordinator(
-            client = EnpoDeviceUnpairApi(pushHttpClient, networkConfiguration),
+            client = EnpoDeviceUnpairClient { EnpoDeviceUnpairResponse.Unavailable },
             credentialVault = credentialVault,
-            clearLocalData = {
-                notificationInbox.clearAll()
-                getSystemService(NotificationManager::class.java).cancelAll()
-                firebaseMessagingRuntime.clearLocalState()
-            },
-            blockNotifications = pairedPushGate::block,
+            firebaseInstallation = true,
         )
         activatePushIfPaired()
     }
 
     fun activatePushIfPaired() {
         applicationScope.launch {
-            if (pairedPushGate.isBlocked() &&
-                credentialVault.availability() == MobileDeviceCredentialAvailability.Available
-            ) {
-                // Revocation may have succeeded before a timeout or process death. Retry
-                // the idempotent request and local cleanup before permitting delivery.
-                runCatching { unpairCoordinator.unpair() }
-            }
             if (!pairedPushGate.isBlocked() &&
-                credentialVault.availability() == MobileDeviceCredentialAvailability.Available
+                firebasePairing.inspect() == EnpoDeviceBootstrapResult.FirebaseAssociationAvailable
             ) {
                 runCatching { firebaseMessagingRuntime.activate() }
             }
@@ -127,6 +110,7 @@ class EnpoApplication : Application(), FirebaseMessagingRuntimeOwner {
     fun resumePushAfterPairing() {
         applicationScope.launch {
             runCatching {
+                check(firebasePairing.inspect() == EnpoDeviceBootstrapResult.FirebaseAssociationAvailable)
                 pairedPushGate.resume()
                 firebaseMessagingRuntime.activate()
             }
