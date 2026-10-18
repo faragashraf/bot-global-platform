@@ -43,7 +43,7 @@ plugins {
 dependencies {
     implementation(projects.enpoConnectMobile.composeApp)
     implementation(projects.firebaseMessaging)
-    implementation(libs.firebase.auth)
+    implementation("com.google.firebase:firebase-auth:24.0.1")
     implementation("com.google.firebase:firebase-functions:22.1.1")
     implementation("com.google.firebase:firebase-appcheck-playintegrity:19.4.1")
     implementation(libs.kotlinx.serialization.json)
