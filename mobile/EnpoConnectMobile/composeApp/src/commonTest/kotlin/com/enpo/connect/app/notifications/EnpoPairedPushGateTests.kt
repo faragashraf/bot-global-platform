@@ -17,6 +17,24 @@ class EnpoPairedPushGateTests {
     private val message = PushMessage(null, emptyMap(), 0, 60)
 
     @Test
+    fun firebaseGateIgnoresLegacyCredentialAndRequiresAssociation() = runTest {
+        val legacy = InMemoryMobileDeviceCredentialVault(MobileDeviceCredential("legacy", "profile-only"))
+        var firebasePaired = false
+        var delivered = 0
+        val gate = EnpoPairedPushGate(InMemoryPreferenceStore(), legacy,
+            PushMessageHandler { delivered++ }, firebasePaired = { firebasePaired })
+        gate.onMessage(message)
+        assertEquals(0, delivered)
+        legacy.clear()
+        firebasePaired = true
+        gate.onMessage(message)
+        assertEquals(1, delivered)
+        firebasePaired = false
+        gate.onMessage(message)
+        assertEquals(1, delivered)
+    }
+
+    @Test
     fun lateDeliveryCannotRepopulateNotificationsAfterUnpair() = runTest {
         val preferences = InMemoryPreferenceStore()
         val vault = InMemoryMobileDeviceCredentialVault(MobileDeviceCredential("device", "secret"))

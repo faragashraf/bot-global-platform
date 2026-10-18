@@ -113,6 +113,7 @@ class EnpoAppState(
                 navigation.reset(EnpoDestination.Pairing)
                 EnpoBootstrapState.Unpaired
             }
+            EnpoDeviceBootstrapResult.FirebaseAssociationAvailable,
             EnpoDeviceBootstrapResult.DeviceCredentialAvailable -> {
                 pairingCoordinator.initializePaired()
                 navigation.reset(EnpoDestination.Home)

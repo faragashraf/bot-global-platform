@@ -14,12 +14,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.mutableStateOf
 import com.botglobal.mobile.platform.appearance.ResolvedAppearance
-import com.botglobal.mobile.platform.device.AndroidUuidInstallationIdGenerator
 import com.botglobal.mobile.platform.device.AndroidRuntimePermissionController
-import com.botglobal.mobile.platform.device.InstallationIdentity
 import com.botglobal.mobile.platform.device.PermissionKind
-import com.botglobal.mobile.platform.device.PreferenceInstallationIdStore
-import com.botglobal.mobile.platform.networking.createNetworkClient
 import com.botglobal.mobile.platform.invitations.QrScanResult
 import com.botglobal.mobile.platform.invitations.QrScannerCapability
 import com.botglobal.mobile.platform.notifications.SemanticNotificationDestination
@@ -30,25 +26,19 @@ import com.botglobal.mobile.platform.reviews.ReviewPolicy
 import com.botglobal.mobile.platform.reviews.RatingInvitationCoordinator
 import com.botglobal.mobile.platform.reviews.RatingInvitationPolicy
 import com.enpo.connect.app.EnpoConnectApp
-import com.enpo.connect.app.network.EnpoConnectV2PairingApi
-import com.enpo.connect.app.network.EnpoNetworkConfiguration
 import com.enpo.connect.app.pairing.EnpoPairingCoordinator
-import com.enpo.connect.app.pairing.EnpoPairingDeviceInfo
 import com.enpo.connect.app.notifications.EnpoNotificationActionHandler
 import com.enpo.connect.app.notifications.EnpoNotificationContract
 import com.enpo.connect.app.notifications.EnpoNotificationPermissionRequester
-import com.enpo.connect.app.state.PlatformEnpoDeviceInfrastructure
 import com.enpo.connect.app.state.EnpoLegacyStorageCompatibility
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
-import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
 class MainActivity : ComponentActivity() {
     private var qrScanContinuation: CancellableContinuation<QrScanResult>? = null
-    private var pairingHttpClient: HttpClient? = null
     private val pendingNotificationId = mutableStateOf<String?>(null)
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -108,44 +98,13 @@ class MainActivity : ComponentActivity() {
 
         val preferences = enpoApplication.preferences
         val reviewPreferences = AndroidPreferenceStore(applicationContext, "enpo_review")
-        val installationPreferences = AndroidPreferenceStore(
-            applicationContext,
-            EnpoLegacyStorageCompatibility.InstallationPreferencesFile,
-        )
-        val installationIdentity = InstallationIdentity(
-            PreferenceInstallationIdStore(
-                installationPreferences,
-                EnpoLegacyStorageCompatibility.InstallationIdKey,
-            ),
-            AndroidUuidInstallationIdGenerator,
-        )
-        val credentialVault = enpoApplication.credentialVault
-        val deviceInfrastructure = PlatformEnpoDeviceInfrastructure(
-            installationIdentity,
-            credentialVault,
-        )
+        val deviceInfrastructure = enpoApplication.firebasePairing
         val networkConfiguration = enpoApplication.networkConfiguration
-        val networkClient = createNetworkClient(networkConfiguration.clientConfiguration)
-            .also { pairingHttpClient = it }
         val runtimeVersion = runtimeVersionName()
         val pairingCoordinator = EnpoPairingCoordinator(
             permissions = permissions,
             scanner = qrScanner,
-            client = EnpoConnectV2PairingApi(
-                client = networkClient,
-                configuration = networkConfiguration,
-                installationIdentity = installationIdentity,
-                deviceInfo = EnpoPairingDeviceInfo(
-                    platform = "android",
-                    deviceName = listOf(Build.MANUFACTURER, Build.MODEL)
-                        .filter(String::isNotBlank)
-                        .joinToString(" ")
-                        .ifBlank { "Android device" }
-                        .take(120),
-                    appVersion = runtimeVersion.takeIf(String::isNotBlank)?.take(50),
-                ),
-            ),
-            credentialVault = credentialVault,
+            durablePairing = enpoApplication.firebasePairing,
         )
         val unpairCoordinator = enpoApplication.unpairCoordinator
 
@@ -213,8 +172,6 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         qrScanContinuation?.cancel()
         qrScanContinuation = null
-        pairingHttpClient?.close()
-        pairingHttpClient = null
         super.onDestroy()
     }
 

@@ -34,6 +34,7 @@ class EnpoPairingCoordinator(
         EnpoPairingClaimResult.Failure(EnpoPairingError.Unknown)
     },
     private val credentialVault: MobileDeviceCredentialVault = InMemoryMobileDeviceCredentialVault(),
+    private val durablePairing: EnpoDurablePairing? = null,
 ) {
     private val operation = Mutex()
     private val mutableState = MutableStateFlow<EnpoPairingState>(EnpoPairingState.Unpaired)
@@ -102,6 +103,16 @@ class EnpoPairingCoordinator(
 
     private suspend fun validateAndClaim(candidate: String) {
         mutableState.value = EnpoPairingState.Validating
+        durablePairing?.let { firebase ->
+            mutableState.value = EnpoPairingState.Claiming
+            val error = firebase.pair(candidate)
+            mutableState.value = when (error) {
+                null -> EnpoPairingState.Paired
+                EnpoPairingError.PersistenceFailure, EnpoPairingError.CredentialUnreadable -> EnpoPairingState.FatalError(error)
+                else -> EnpoPairingState.RecoverableError(error)
+            }
+            return
+        }
         when (val validation = ConnectQrContract.validate(candidate)) {
             ConnectQrValidation.InvalidQr -> failRecoverably(EnpoPairingError.InvalidQr)
             ConnectQrValidation.UnsupportedQr -> failRecoverably(EnpoPairingError.UnsupportedQr)

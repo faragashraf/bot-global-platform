@@ -13,12 +13,15 @@ class EnpoPairedPushGate(
     private val preferences: PreferenceStore,
     private val credentialVault: MobileDeviceCredentialVault,
     private val delegate: PushMessageHandler,
+    private val firebasePaired: (suspend () -> Boolean)? = null,
 ) : PushMessageHandler {
     private val mutex = Mutex()
 
     override suspend fun onMessage(message: PushMessage) = mutex.withLock {
         if (isBlocked()) return@withLock
-        if (credentialVault.availability() != MobileDeviceCredentialAvailability.Available) return@withLock
+        val paired = firebasePaired?.invoke()
+            ?: (credentialVault.availability() == MobileDeviceCredentialAvailability.Available)
+        if (!paired) return@withLock
         delegate.onMessage(message)
     }
 

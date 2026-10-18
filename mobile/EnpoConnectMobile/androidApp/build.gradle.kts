@@ -1,6 +1,8 @@
 import java.util.Properties
 import java.security.MessageDigest
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import com.google.gms.googleservices.GoogleServicesTask
+import groovy.json.JsonSlurper
 
 fun String.asBuildConfigString(): String = "\"${replace("\\", "\\\\").replace("\"", "\\\"")}\""
 
@@ -41,6 +43,10 @@ plugins {
 dependencies {
     implementation(projects.enpoConnectMobile.composeApp)
     implementation(projects.firebaseMessaging)
+    implementation(libs.firebase.auth)
+    implementation("com.google.firebase:firebase-functions:22.1.1")
+    implementation("com.google.firebase:firebase-appcheck-playintegrity:19.4.1")
+    implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.activity.compose)
     implementation(libs.compose.uiToolingPreview)
     implementation(libs.zxing.core.api23)
@@ -75,11 +81,14 @@ android {
 
     buildTypes {
         getByName("debug") {
+            applicationIdSuffix = ".test"
+            buildConfigField("String", "FIREBASE_ENVIRONMENT", "test".asBuildConfigString())
             manifestPlaceholders["usesCleartextTraffic"] = "true"
             buildConfigField("String", "PUBLIC_BASE_URL", enpoDebugPublicBaseUrl.asBuildConfigString())
             buildConfigField("String", "NETWORK_ENVIRONMENT", "development".asBuildConfigString())
         }
         getByName("release") {
+            buildConfigField("String", "FIREBASE_ENVIRONMENT", "production".asBuildConfigString())
             isMinifyEnabled = false
             manifestPlaceholders["usesCleartextTraffic"] = "false"
             buildConfigField("String", "PUBLIC_BASE_URL", enpoProductionPublicBaseUrl.asBuildConfigString())
@@ -111,20 +120,65 @@ tasks.register("verifyEnpoMigrationIdentity") {
     }
 }
 
-tasks.register("verifyEnpoFirebaseConfiguration") {
+val verifyEnpoFirebaseConfiguration = tasks.register("verifyEnpoFirebaseConfiguration") {
     group = "verification"
-    description = "Requires the locally or CI-provisioned ENPO Firebase configuration."
-    doLast {
-        val configuration = file("google-services.json")
-        check(configuration.exists()) {
-            "Provision EnpoConnectMobile/androidApp/google-services.json from the ENPO Firebase project."
+    description = "Verifies all separately provisioned ENPO Firebase variant configurations."
+}
+
+androidComponents.onVariants { variant ->
+    val variantName = variant.name.replaceFirstChar { it.uppercaseChar() }
+    val configurationPath = "src/${variant.buildType}/google-services.json"
+    val configuration = layout.projectDirectory.file(configurationPath).asFile
+    val expectedPackage = variant.applicationId.get()
+    val verifyConfiguration = tasks.register("verifyEnpo${variantName}FirebaseConfiguration") {
+        group = "verification"
+        description = "Requires an explicit Firebase configuration for ENPO ${variant.name}."
+        doLast {
+            check(variant.buildType == "debug") {
+                "Production Firebase project/app identity is not approved or provisioned; release is disabled."
+            }
+            check(configuration.isFile) {
+                "Provision EnpoConnectMobile/androidApp/$configurationPath for $expectedPackage. " +
+                    "Root and other variant Firebase configurations are not permitted as fallbacks."
+            }
+            // Parse structurally: whitespace and formatting must not affect package validation.
+            val json = try {
+                JsonSlurper().parse(configuration) as? Map<*, *>
+            } catch (_: Exception) {
+                // Parser exceptions may contain SDK configuration values; keep diagnostics minimal.
+                error("The ENPO $variantName Firebase configuration is not valid JSON.")
+            }
+            val clients = json?.get("client") as? List<*>
+            val project = json?.get("project_info") as? Map<*, *>
+            check(project?.get("project_id") == "enpo-connect-ac95e" &&
+                project["project_number"] == "1050239113874") {
+                "ENPO Test requires the approved Firebase project identity."
+            }
+            check(clients?.size == 1 && ((clients.single() as? Map<*, *>)
+                ?.get("client_info") as? Map<*, *>)?.get("mobilesdk_app_id") ==
+                "1:1050239113874:android:9c956c25b2ee6368ee644b") {
+                "ENPO Test requires exactly the approved Android Firebase app."
+            }
+            val packages = clients?.map { client ->
+                val info = (client as? Map<*, *>)?.get("client_info") as? Map<*, *>
+                val androidInfo = info?.get("android_client_info") as? Map<*, *>
+                androidInfo?.get("package_name")
+            }
+            check(!packages.isNullOrEmpty() && packages.all { it == expectedPackage }) {
+                "The ENPO $variantName Firebase configuration must contain only $expectedPackage clients."
+            }
         }
-        val configurationText = configuration.readText()
-        check("\"package_name\": \"com.enpo.connect\"" in configurationText) {
-            "The provisioned Firebase configuration does not target com.enpo.connect."
-        }
-        check("com.botglobal.nqrb" !in configurationText) {
-            "The ENPO Android module must not use the NQRB Firebase configuration."
+    }
+    verifyEnpoFirebaseConfiguration.configure { dependsOn(verifyConfiguration) }
+    tasks.matching { it.name == "pre${variantName}Build" }.configureEach {
+        dependsOn(verifyConfiguration)
+    }
+    tasks.withType<GoogleServicesTask>().configureEach {
+        if (name == "process${variantName}GoogleServices") {
+            // Pin the plugin input as well as validation, including direct process task invocation.
+            googleServicesJsonFiles.set(listOf(configuration))
+            googleServicesJsonFiles.disallowChanges()
+            dependsOn(verifyConfiguration)
         }
     }
 }
@@ -160,6 +214,5 @@ tasks.register("verifyEnpoProductBranding") {
 
 tasks.named("preBuild").configure {
     dependsOn("verifyEnpoMigrationIdentity")
-    dependsOn("verifyEnpoFirebaseConfiguration")
     dependsOn("verifyEnpoProductBranding")
 }

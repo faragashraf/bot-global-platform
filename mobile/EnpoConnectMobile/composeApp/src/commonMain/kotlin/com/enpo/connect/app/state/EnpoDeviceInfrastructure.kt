@@ -6,6 +6,7 @@ import com.botglobal.mobile.platform.notifications.MobileDeviceCredentialVault
 
 sealed interface EnpoDeviceBootstrapResult {
     data object Unpaired : EnpoDeviceBootstrapResult
+    data object FirebaseAssociationAvailable : EnpoDeviceBootstrapResult
     data object DeviceCredentialAvailable : EnpoDeviceBootstrapResult
     data object CredentialUnreadable : EnpoDeviceBootstrapResult
 }
