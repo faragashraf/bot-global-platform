@@ -49,16 +49,9 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.enpo.connect.app.state.EnpoStartupAnimationSpec
 import com.enpo.connect.app.state.EnpoStartupBranding
-import com.enpo.connect.resources.Res
-import com.enpo.connect.resources.connect_logo_dark
-import com.enpo.connect.resources.connect_logo_light
-import com.enpo.connect.resources.organization_logo_dark
-import com.enpo.connect.resources.organization_logo_light
-import com.enpo.connect.resources.splash_cinematic_background
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import org.jetbrains.compose.resources.painterResource
 
 enum class EnpoPairedTab {
     Home,
@@ -141,7 +134,7 @@ fun EnpoSplash(strings: EnpoStrings) {
             .background(Color(0xFF050D11)),
     ) {
         Image(
-            painter = painterResource(Res.drawable.splash_cinematic_background),
+            painter = enpoArtworkPainter(EnpoArtwork.SplashCinematicBackground),
             contentDescription = null,
             modifier = Modifier
                 .fillMaxSize()
@@ -161,7 +154,7 @@ fun EnpoSplash(strings: EnpoStrings) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Image(
-                    painter = painterResource(Res.drawable.connect_logo_dark),
+                    painter = enpoArtworkPainter(EnpoArtwork.ConnectLogoDark),
                     contentDescription = EnpoStartupBranding.Connect,
                     modifier = Modifier
                         .weight(1f)
@@ -182,7 +175,7 @@ fun EnpoSplash(strings: EnpoStrings) {
                 )
                 Spacer(Modifier.width(12.dp))
                 Image(
-                    painter = painterResource(Res.drawable.organization_logo_dark),
+                    painter = enpoArtworkPainter(EnpoArtwork.OrganizationLogoDark),
                     contentDescription = EnpoStartupBranding.EgyptPost,
                     modifier = Modifier
                         .weight(1f)
@@ -223,8 +216,8 @@ fun EnpoBrandHeader(isDark: Boolean) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Image(
-                painter = painterResource(
-                    if (isDark) Res.drawable.connect_logo_dark else Res.drawable.connect_logo_light,
+                painter = enpoArtworkPainter(
+                    if (isDark) EnpoArtwork.ConnectLogoDark else EnpoArtwork.ConnectLogoLight,
                 ),
                 contentDescription = "Connect",
                 modifier = Modifier.weight(1f).height(50.dp),
@@ -238,8 +231,12 @@ fun EnpoBrandHeader(isDark: Boolean) {
                     .background(MaterialTheme.colorScheme.primary.copy(alpha = .55f)),
             )
             Image(
-                painter = painterResource(
-                    if (isDark) Res.drawable.organization_logo_dark else Res.drawable.organization_logo_light,
+                painter = enpoArtworkPainter(
+                    if (isDark) {
+                        EnpoArtwork.OrganizationLogoDark
+                    } else {
+                        EnpoArtwork.OrganizationLogoLight
+                    },
                 ),
                 contentDescription = "Egypt Post",
                 modifier = Modifier.weight(1f).height(62.dp),

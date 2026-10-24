@@ -12,6 +12,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import com.botglobal.mobile.platform.appearance.ResolvedAppearance
 import com.botglobal.mobile.platform.device.AndroidRuntimePermissionController
@@ -31,6 +32,8 @@ import com.enpo.connect.app.notifications.EnpoNotificationActionHandler
 import com.enpo.connect.app.notifications.EnpoNotificationContract
 import com.enpo.connect.app.notifications.EnpoNotificationPermissionRequester
 import com.enpo.connect.app.state.EnpoLegacyStorageCompatibility
+import com.enpo.connect.app.ui.LocalEnpoArtworkPainter
+import com.enpo.connect.app.ui.rememberEnpoAndroidArtworkPainter
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.CancellableContinuation
@@ -130,31 +133,34 @@ class MainActivity : ComponentActivity() {
         )
 
         setContent {
-            EnpoConnectApp(
-                runtimeVersionName = runtimeVersion,
-                preferences = preferences,
-                deviceInfrastructure = deviceInfrastructure,
-                networkConfiguration = networkConfiguration,
-                pairingCoordinator = pairingCoordinator,
-                unpairCoordinator = unpairCoordinator,
-                notificationInbox = enpoApplication.notificationInbox,
-                notificationId = pendingNotificationId.value,
-                onNotificationHandled = { pendingNotificationId.value = null },
-                notificationPermissionRequester = notificationPermissionRequester(preferences),
-                notificationActionHandler = notificationActionHandler(),
-                onPairingCompleted = enpoApplication::resumePushAfterPairing,
-                onResolvedAppearanceChanged = ::applySystemBarAppearance,
-                reviews = reviewCoordinator,
-                ratingInvitation = ratingInvitation,
-                onRateApp = {
-                    runCatching {
-                        startActivity(Intent(
-                            Intent.ACTION_VIEW,
-                            Uri.parse("https://play.google.com/store/apps/details?id=com.enpo.connect"),
-                        ))
-                    }.isSuccess
-                },
-            )
+            val artworkPainter = rememberEnpoAndroidArtworkPainter()
+            CompositionLocalProvider(LocalEnpoArtworkPainter provides artworkPainter) {
+                EnpoConnectApp(
+                    runtimeVersionName = runtimeVersion,
+                    preferences = preferences,
+                    deviceInfrastructure = deviceInfrastructure,
+                    networkConfiguration = networkConfiguration,
+                    pairingCoordinator = pairingCoordinator,
+                    unpairCoordinator = unpairCoordinator,
+                    notificationInbox = enpoApplication.notificationInbox,
+                    notificationId = pendingNotificationId.value,
+                    onNotificationHandled = { pendingNotificationId.value = null },
+                    notificationPermissionRequester = notificationPermissionRequester(preferences),
+                    notificationActionHandler = notificationActionHandler(),
+                    onPairingCompleted = enpoApplication::resumePushAfterPairing,
+                    onResolvedAppearanceChanged = ::applySystemBarAppearance,
+                    reviews = reviewCoordinator,
+                    ratingInvitation = ratingInvitation,
+                    onRateApp = {
+                        runCatching {
+                            startActivity(Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse("https://play.google.com/store/apps/details?id=com.enpo.connect"),
+                            ))
+                        }.isSuccess
+                    },
+                )
+            }
         }
     }
 
