@@ -1,5 +1,7 @@
+using System.Net.Mail;
 using BotGlobal.Contracts.Calling;
 using BotGlobal.Identity.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 
 namespace BotGlobal.Identity.Application;
@@ -81,20 +83,10 @@ internal sealed class CallingAccountDirectory(IdentityDbContext db) : ICallingAc
         int pageSize,
         CancellationToken cancellationToken)
     {
-        var normalized = applicationKey.Trim().ToLowerInvariant();
-        var search = query.Trim();
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 50);
 
-        var rows = await ActiveNonGuestQuery(normalized)
-            .Where(item =>
-                item.Id != currentMembershipId &&
-                item.DisplayName.Contains(search))
-            .OrderBy(item => item.DisplayName)
-            .ThenBy(item => item.Id)
-            .Skip((page - 1) * pageSize)
-            .Take(pageSize + 1)
-            .Select(item => new CallingAccountDescriptor(item.Id, item.DisplayName, item.SubjectId))
+        var rows = await SearchActiveNonGuestsQuery(applicationKey, currentMembershipId, query, page, pageSize)
             .ToListAsync(cancellationToken);
 
         return new CallingAccountSearchPage(
@@ -102,6 +94,40 @@ internal sealed class CallingAccountDirectory(IdentityDbContext db) : ICallingAc
             page,
             pageSize,
             rows.Count > pageSize);
+    }
+
+    // Shared with relational translation tests so they exercise the production query.
+    internal IQueryable<CallingAccountDescriptor> SearchActiveNonGuestsQuery(
+        string applicationKey,
+        Guid currentMembershipId,
+        string query,
+        int page,
+        int pageSize)
+    {
+        var normalized = applicationKey.Trim().ToLowerInvariant();
+        var search = query.Trim();
+        // Accept a bare full address, never a display-name wrapper or wildcard pattern.
+        // Underscores are literal valid address characters; equality never expands them.
+        var normalizedEmail = search.IndexOfAny(['*', '%', '?', '[', ']']) < 0 &&
+            !search.Any(char.IsWhiteSpace) &&
+            MailAddress.TryCreate(search, out var address) &&
+            string.Equals(address.Address, search, StringComparison.Ordinal)
+                ? new UpperInvariantLookupNormalizer().NormalizeEmail(search)
+                : null;
+
+        return ActiveNonGuestQuery(normalized)
+            .Where(item =>
+                item.Id != currentMembershipId &&
+                (item.DisplayName.Contains(search) ||
+                 (normalizedEmail != null && db.Users.Any(user =>
+                     user.Id == item.GlobalUserId &&
+                     user.IsActive &&
+                     user.NormalizedEmail == normalizedEmail))))
+            .OrderBy(item => item.DisplayName)
+            .ThenBy(item => item.Id)
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize + 1)
+            .Select(item => new CallingAccountDescriptor(item.Id, item.DisplayName, item.SubjectId));
     }
 
     private IQueryable<Domain.ApplicationMembership> ActiveNonGuestQuery(string applicationKey) =>

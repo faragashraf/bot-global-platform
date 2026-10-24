@@ -352,6 +352,7 @@ public sealed class PlatformHttpSecurityTests
         // No audience read or provider dispatch is permitted in this HTTP test host.
         builder.Services.AddSingleton<IMobileBroadcastAudienceReader, UnusedCampaignDependencies>();
         builder.Services.AddSingleton<IMobileNotificationTransport, UnusedCampaignDependencies>();
+        builder.Services.AddSingleton<BotGlobal.Contracts.Communication.IPresenceLeaseService>(_ => throw new InvalidOperationException("Presence is outside this HTTP security fixture."));
         builder.Services.AddPlatformHttpSecurity();
         builder.Services.AddProblemDetails();
         builder.Services.AddSignalR();

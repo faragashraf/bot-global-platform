@@ -16,12 +16,17 @@ internal interface NqrbIncomingCallPushSession {
 }
 
 internal interface NqrbGeneralPushNotificationSink {
-    suspend fun show(messageId: String?, title: String, body: String)
+    suspend fun show(messageId: String?, title: String, body: String, destination: String? = null)
+}
+
+internal fun interface NqrbChatPushSynchronizer {
+    suspend fun synchronize(conversationId: String?)
 }
 
 internal class NqrbPushMessageHandler(
     private val session: NqrbIncomingCallPushSession,
     private val generalNotifications: NqrbGeneralPushNotificationSink = IgnoreGeneralPushNotifications,
+    private val chat: NqrbChatPushSynchronizer = IgnoreChatPushSynchronizer,
     private val nowEpochMillis: () -> Long = System::currentTimeMillis,
     private val pause: suspend (Long) -> Unit = ::delay,
     private val logger: (String, Throwable?) -> Unit = { message, error ->
@@ -33,7 +38,8 @@ internal class NqrbPushMessageHandler(
     constructor(
         runtime: NqrbCallRuntime,
         generalNotifications: NqrbGeneralPushNotificationSink,
-    ) : this(NqrbCallSessionPushAdapter(runtime.session), generalNotifications)
+        chat: NqrbChatPushSynchronizer = IgnoreChatPushSynchronizer,
+    ) : this(NqrbCallSessionPushAdapter(runtime.session), generalNotifications, chat)
 
     override suspend fun onMessage(message: PushMessage) {
         val type = message.data["type"]
@@ -42,15 +48,18 @@ internal class NqrbPushMessageHandler(
             handleCallPush(type, callId, message)
             return
         }
-
-        val title = firstNonBlank(message.data, "title", "titleAr", "titleEn")
-        val body = firstNonBlank(message.data, "body", "bodyAr", "bodyEn")
-        if (title != null || body != null) {
+        if (type == "chat_message") {
+            val conversationId = message.data["conversationId"]
+            chat.synchronize(conversationId)
+            val title = firstNonBlank(message.data, "title", "titleAr", "titleEn") ?: "Nqrb"
+            val body = firstNonBlank(message.data, "body", "bodyAr", "bodyEn") ?: ""
             generalNotifications.show(
-                message.messageId,
-                title ?: "Nqrb",
-                body ?: "",
+                message.data["notificationId"] ?: message.data["messageId"] ?: message.messageId,
+                title,
+                body,
+                conversationId.chatDestination() ?: message.data["destination"]?.takeIf(String::isNotBlank),
             )
+            return
         }
     }
 
@@ -103,9 +112,15 @@ internal class NqrbPushMessageHandler(
     private fun firstNonBlank(data: Map<String, String>, vararg keys: String): String? =
         keys.firstNotNullOfOrNull { key -> data[key]?.trim()?.takeIf(String::isNotEmpty) }
 
-    private fun isOpaqueCallId(value: String) = runCatching { java.util.UUID.fromString(value) }.isSuccess
+    private fun String?.chatDestination(): String? =
+        this?.trim()?.takeIf(::isOpaqueUuid)?.let { "$ChatDestinationPrefix$it" }
+
+    private fun isOpaqueCallId(value: String) = isOpaqueUuid(value)
+
+    private fun isOpaqueUuid(value: String) = runCatching { java.util.UUID.fromString(value) }.isSuccess
 
     private companion object {
+        const val ChatDestinationPrefix = "chat:"
         const val MaxIncomingAttempts = 3
         const val RetryDelayMillis = 500L
         val CallPushTypes = setOf(
@@ -118,7 +133,11 @@ internal class NqrbPushMessageHandler(
 }
 
 private object IgnoreGeneralPushNotifications : NqrbGeneralPushNotificationSink {
-    override suspend fun show(messageId: String?, title: String, body: String) = Unit
+    override suspend fun show(messageId: String?, title: String, body: String, destination: String?) = Unit
+}
+
+private object IgnoreChatPushSynchronizer : NqrbChatPushSynchronizer {
+    override suspend fun synchronize(conversationId: String?) = Unit
 }
 
 private class NqrbCallSessionPushAdapter(

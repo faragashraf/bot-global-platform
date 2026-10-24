@@ -5,12 +5,17 @@ import com.botglobal.mobile.platform.voice.VoiceRoomSnapshot
 import com.botglobal.mobile.platform.voice.VoiceRoomState
 import com.botglobal.mobile.platform.voice.VoiceMediaStats
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
@@ -29,6 +34,142 @@ class CallSessionControllerTests {
         runCurrent()
         assertEquals(CallState.Active, fixture.session.state.value.state)
         assertEquals(listOf(true, false), fixture.platform.ringbackEvents)
+    }
+
+    @Test
+    fun nqrb_ringback_waits_for_authenticated_presentation_receipt() = runTest {
+        val operationOrder = mutableListOf<String>()
+        val signaling = FakeSignaling(operationOrder)
+        val voice = FakeVoice(operationOrder)
+        val platform = FakePlatform(operationOrder)
+        val session = CallSessionController(
+            backgroundScope, signaling, voice, platform, requirePresentationForRingback = true,
+        )
+        val started = assertIs<StartCallResult.Started>(session.start(request()))
+
+        voice.emit(VoiceRoomState.WaitingForPeer)
+        runCurrent()
+        assertEquals(CallState.Connecting, session.state.value.state)
+        assertEquals(emptyList(), platform.ringbackEvents)
+
+        signaling.mutableEvents.emit(CallSignalingEvent.DeliveryUpdated(
+            CallDeliveryStatus(started.callId, CallDeliveryState.Presented, revision = 2),
+        ))
+        runCurrent()
+
+        assertEquals(CallState.Ringing, session.state.value.state)
+        assertEquals(listOf(true), platform.ringbackEvents)
+    }
+
+
+    @Test
+    fun nqrb_waiting_peer_state_does_not_become_ringing_before_presentation_receipt() = runTest {
+        val operationOrder = mutableListOf<String>()
+        val signaling = FakeSignaling(operationOrder)
+        val voice = FakeVoice(operationOrder)
+        val platform = FakePlatform(operationOrder)
+        val session = CallSessionController(
+            backgroundScope, signaling, voice, platform, requirePresentationForRingback = true,
+        )
+        val started = assertIs<StartCallResult.Started>(session.start(request()))
+
+        voice.emit(VoiceRoomState.WaitingForPeer)
+        runCurrent()
+
+        assertEquals(CallState.Connecting, session.state.value.state)
+        assertEquals(emptyList(), platform.ringbackEvents)
+
+        signaling.mutableEvents.emit(CallSignalingEvent.DeliveryUpdated(
+            CallDeliveryStatus(started.callId, CallDeliveryState.Presented, revision = 2),
+        ))
+        runCurrent()
+
+        assertEquals(CallState.Ringing, session.state.value.state)
+        assertEquals(listOf(true), platform.ringbackEvents)
+    }
+
+    @Test
+    fun optional_delivery_query_failure_does_not_end_a_legacy_call() = runTest {
+        val fixture = fixture(backgroundScope)
+        fixture.signaling.deliveryFailure = UnsupportedOperationException("method unavailable")
+
+        assertIs<StartCallResult.Started>(fixture.session.start(request()))
+
+        assertEquals(CallState.Connecting, fixture.session.state.value.state)
+        assertEquals(0, fixture.signaling.ends)
+        assertEquals(1, fixture.voice.joinCount)
+    }
+
+    @Test
+    fun nqrb_outgoing_call_waits_before_ending_when_no_device_receipt_arrives() = runTest {
+        val operationOrder = mutableListOf<String>()
+        val signaling = FakeSignaling(operationOrder)
+        val voice = FakeVoice(operationOrder)
+        val platform = FakePlatform(operationOrder)
+        val session = CallSessionController(
+            backgroundScope, signaling, voice, platform, requirePresentationForRingback = true,
+        )
+
+        assertIs<StartCallResult.Started>(session.start(request()))
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals(CallState.Connecting, session.state.value.state)
+        assertEquals(0, signaling.ends)
+        assertEquals(0, platform.endCount)
+
+        advanceTimeBy(15_000)
+        runCurrent()
+
+        assertEquals(CallState.Ended, session.state.value.state)
+        assertEquals(CallTerminationReason.Missed, session.state.value.terminationReason)
+        assertEquals(1, signaling.ends)
+        assertEquals(1, voice.leaves)
+        assertEquals(1, platform.endCount)
+    }
+
+    @Test
+    fun nqrb_presentation_receipt_cancels_unreached_timeout() = runTest {
+        val operationOrder = mutableListOf<String>()
+        val signaling = FakeSignaling(operationOrder)
+        val voice = FakeVoice(operationOrder)
+        val platform = FakePlatform(operationOrder)
+        val session = CallSessionController(
+            backgroundScope, signaling, voice, platform, requirePresentationForRingback = true,
+        )
+        runCurrent()
+        val started = assertIs<StartCallResult.Started>(session.start(request()))
+
+        signaling.mutableEvents.emit(CallSignalingEvent.DeliveryUpdated(
+            CallDeliveryStatus(started.callId, CallDeliveryState.Presented, revision = 2),
+        ))
+        runCurrent()
+        advanceTimeBy(20_000)
+        runCurrent()
+
+        assertEquals(CallState.Connecting, session.state.value.state)
+        assertEquals(0, signaling.ends)
+        assertEquals(0, platform.endCount)
+    }
+
+    @Test
+    fun reconnect_applies_a_terminal_delivery_revision_and_releases_media() = runTest {
+        val fixture = fixture(backgroundScope)
+        val started = assertIs<StartCallResult.Started>(fixture.session.start(request()))
+        fixture.session.signalingInterrupted()
+        fixture.signaling.delivery = CallDeliveryStatus(
+            started.callId,
+            CallDeliveryState.Terminal,
+            revision = 4,
+            terminal = true,
+            terminalReason = "expired",
+        )
+
+        fixture.session.signalingRecovered()
+
+        assertEquals(CallState.Expired, fixture.session.state.value.state)
+        assertEquals(CallTerminationReason.Expired, fixture.session.state.value.terminationReason)
+        assertEquals(1, fixture.voice.leaves)
+        assertEquals(1, fixture.platform.endCount)
     }
 
     @Test
@@ -163,9 +304,26 @@ class CallSessionControllerTests {
     }
 
     @Test
+    fun a_new_call_waits_for_owned_failed_media_cleanup() = runTest {
+        val fixture = fixture(backgroundScope)
+        fixture.session.start(request())
+        fixture.voice.leaveGate = CompletableDeferred()
+        fixture.voice.emit(VoiceRoomState.Failed)
+        runCurrent()
+
+        val next = async { fixture.session.start(request("member-b")) }
+        runCurrent()
+        assertTrue(!next.isCompleted)
+
+        fixture.voice.leaveGate!!.complete(Unit)
+        assertIs<StartCallResult.Started>(next.await())
+        assertEquals("member-b", fixture.session.state.value.participant?.membershipId)
+    }
+
+    @Test
     fun usage_duration_starts_at_active_media_and_excludes_preconnection_time() = runTest {
         var now = 1_000L
-        val fixture = fixture(backgroundScope) { now }
+        val fixture = fixture(backgroundScope, nowEpochMillis = { now })
         fixture.session.start(request())
 
         now = 31_000L
@@ -434,16 +592,177 @@ class CallSessionControllerTests {
         assertEquals(1, fixture.signaling.ends)
     }
 
+    @Test
+    fun cancellation_during_start_cleans_up_the_returned_server_call_and_rethrows() = runTest {
+        val fixture = fixture(backgroundScope)
+        fixture.signaling.startGate = CompletableDeferred()
+        val job = launch { fixture.session.start(request()) }
+        runCurrent()
+
+        job.cancel()
+        fixture.signaling.startGate!!.complete(StartedCall(CallId("late-call"), request().callee))
+        job.join()
+
+        assertTrue(job.isCancelled)
+        assertEquals(1, fixture.signaling.ends)
+        assertEquals(CallState.Cancelled, fixture.session.state.value.state)
+        assertEquals("call_start_cancelled", fixture.session.state.value.error)
+    }
+
+    @Test
+    fun account_change_fences_a_late_start_reply_and_never_adopts_the_old_call() = runTest {
+        val fixture = fixture(backgroundScope)
+        fixture.signaling.startGate = CompletableDeferred()
+        val result = async { fixture.session.start(request()) }
+        runCurrent()
+
+        fixture.session.clearForAccountChange()
+        fixture.signaling.startGate!!.complete(StartedCall(CallId("old-account-call"), request().callee))
+
+        assertEquals(StartCallResult.Failed("call_start_cancelled"), result.await())
+        assertEquals(CallState.Idle, fixture.session.state.value.state)
+        assertEquals(1, fixture.signaling.ends)
+    }
+
+    @Test
+    fun late_cancelled_a_cannot_end_or_republish_b_after_account_idle() = runTest {
+        val owners = ArrayDeque(listOf(CallOwner("owner-a"), CallOwner("owner-b")))
+        val fixture = fixture(backgroundScope, ownerFactory = { owners.removeFirst() }, strictPlatform = true)
+        val gate = CompletableDeferred<StartedCall>()
+        fixture.signaling.startGate = gate
+        val a = async { fixture.session.start(request("member-a")) }
+        runCurrent()
+
+        fixture.session.clearForAccountChange()
+        fixture.signaling.startGate = null
+        val b = assertIs<StartCallResult.Started>(fixture.session.start(request("member-b")))
+        gate.complete(StartedCall(CallId("late-a"), request("member-a").callee))
+
+        assertEquals(StartCallResult.Failed("call_start_cancelled"), a.await())
+        assertEquals(b.callId, fixture.session.state.value.callId)
+        assertEquals("member-b", fixture.session.state.value.participant?.membershipId)
+        assertEquals(listOf(CallOwner("owner-a")), fixture.platform.targetedEndOwners)
+    }
+
+    @Test
+    fun stale_targeted_end_route_and_answer_actions_cannot_mutate_b() = runTest {
+        val owners = ArrayDeque(listOf(CallOwner("owner-a"), CallOwner("owner-b")))
+        val fixture = fixture(backgroundScope, ownerFactory = { owners.removeFirst() }, strictPlatform = true)
+        fixture.session.start(request("member-a"))
+        fixture.session.end(CallOwner("owner-a"), CallTerminationReason.Local)
+        val b = assertIs<StartCallResult.Started>(fixture.session.start(request("member-b")))
+
+        fixture.platform.targetedEvents.emit(TargetedCallPlatformAction(CallOwner("owner-a"), CallPlatformAction.End))
+        fixture.platform.targetedEvents.emit(TargetedCallPlatformAction(
+            CallOwner("owner-a"), CallPlatformAction.RouteChanged(CallAudioRoute.Speaker),
+        ))
+        fixture.platform.targetedEvents.emit(TargetedCallPlatformAction(CallOwner("owner-a"), CallPlatformAction.Answer))
+        fixture.platform.targetedEvents.emit(TargetedCallPlatformAction(CallOwner("owner-a"), CallPlatformAction.Reject))
+        runCurrent()
+
+        assertEquals(b.callId, fixture.session.state.value.callId)
+        assertEquals(CallState.Connecting, fixture.session.state.value.state)
+        assertEquals(CallAudioRoute.System, fixture.session.state.value.media.route)
+    }
+
+    @Test
+    fun stale_a_media_activation_and_ringback_cannot_publish_over_b() = runTest {
+        val owners = ArrayDeque(listOf(CallOwner("owner-a"), CallOwner("owner-b")))
+        val fixture = fixture(backgroundScope, ownerFactory = { owners.removeFirst() }, strictPlatform = true)
+        fixture.session.start(request("member-a"))
+        val aGeneration = fixture.voice.currentGeneration
+        fixture.session.end(CallOwner("owner-a"), CallTerminationReason.Local)
+        fixture.session.start(request("member-b"))
+
+        fixture.voice.emitForGeneration(aGeneration, VoiceRoomState.WaitingForPeer)
+        fixture.voice.emitForGeneration(aGeneration, VoiceRoomState.Connected)
+        runCurrent()
+
+        assertEquals(CallState.Connecting, fixture.session.state.value.state)
+        assertEquals(emptyList(), fixture.platform.ringbackEvents)
+        assertEquals(0, fixture.platform.activeCount)
+    }
+
+    @Test
+    fun unknown_owned_media_cleanup_denies_a_replacement_call() = runTest {
+        val owners = ArrayDeque(listOf(CallOwner("owner-a"), CallOwner("owner-b")))
+        val fixture = fixture(backgroundScope, ownerFactory = { owners.removeFirst() }, strictPlatform = true)
+        fixture.session.start(request())
+        fixture.voice.leaveFailure = IllegalStateException("native media cleanup pending")
+
+        fixture.session.end(CallOwner("owner-a"), CallTerminationReason.Failed)
+
+        assertEquals(StartCallResult.ActiveCallExists, fixture.session.start(request("member-b")))
+        assertEquals(CallCleanupResult.Unknown, fixture.platform.mediaCleanup.last())
+        assertFalse(fixture.platform.targetedEndOwners.contains(CallOwner("owner-b")))
+    }
+
+    @Test
+    fun unknown_owned_platform_cleanup_denies_a_replacement_call() = runTest {
+        val owners = ArrayDeque(listOf(CallOwner("owner-a"), CallOwner("owner-b")))
+        val fixture = fixture(backgroundScope, ownerFactory = { owners.removeFirst() }, strictPlatform = true)
+        fixture.session.start(request())
+        fixture.platform.endResult = CallCleanupResult.Unknown
+
+        fixture.session.end(CallOwner("owner-a"), CallTerminationReason.Failed)
+
+        assertEquals(StartCallResult.ActiveCallExists, fixture.session.start(request("member-b")))
+        assertEquals(CallCleanupResult.Succeeded, fixture.platform.mediaCleanup.last())
+        assertFalse(fixture.platform.targetedEndOwners.contains(CallOwner("owner-b")))
+    }
+
+    @Test
+    fun delayed_platform_cleanup_is_retried_before_replacement_call() = runTest {
+        val owners = ArrayDeque(listOf(CallOwner("owner-a"), CallOwner("owner-b")))
+        val fixture = fixture(backgroundScope, ownerFactory = { owners.removeFirst() }, strictPlatform = true)
+        fixture.session.start(request())
+        fixture.platform.endResults.addAll(listOf(CallCleanupResult.Unknown, CallCleanupResult.Succeeded))
+
+        fixture.session.end(CallOwner("owner-a"), CallTerminationReason.Local)
+        advanceTimeBy(250)
+        runCurrent()
+
+        val next = assertIs<StartCallResult.Started>(fixture.session.start(request("member-b")))
+        assertEquals(CallId("call-2"), next.callId)
+        assertEquals("member-b", fixture.session.state.value.participant?.membershipId)
+    }
+
+    @Test
+    fun delayed_media_cleanup_is_retried_before_replacement_call() = runTest {
+        val owners = ArrayDeque(listOf(CallOwner("owner-a"), CallOwner("owner-b"), CallOwner("owner-c")))
+        val fixture = fixture(backgroundScope, ownerFactory = { owners.removeFirst() }, strictPlatform = true)
+        fixture.session.start(request())
+        fixture.voice.leaveFailures.add(IllegalStateException("native media cleanup pending"))
+
+        fixture.session.end(CallOwner("owner-a"), CallTerminationReason.Local)
+        assertEquals(StartCallResult.ActiveCallExists, fixture.session.start(request("member-b")))
+        advanceTimeBy(250)
+        runCurrent()
+
+        val next = assertIs<StartCallResult.Started>(fixture.session.start(request("member-b")))
+        assertEquals(CallId("call-2"), next.callId)
+        assertEquals(listOf(CallCleanupResult.Unknown, CallCleanupResult.Succeeded), fixture.platform.mediaCleanup)
+    }
+
     private fun fixture(
         scope: kotlinx.coroutines.CoroutineScope,
         nowEpochMillis: () -> Long = { 42L },
+        ownerFactory: (() -> CallOwner)? = null,
+        strictPlatform: Boolean = false,
     ): Fixture {
         val operationOrder = mutableListOf<String>()
         val signaling = FakeSignaling(operationOrder)
         val voice = FakeVoice(operationOrder)
-        val platform = FakePlatform(operationOrder)
+        val platform = FakePlatform(operationOrder, strictPlatform)
         return Fixture(
-            CallSessionController(scope, signaling, voice, platform, nowEpochMillis = nowEpochMillis),
+            CallSessionController(
+                scope,
+                signaling,
+                voice,
+                platform,
+                nowEpochMillis = nowEpochMillis,
+                ownerFactory = ownerFactory ?: { CallOwner("test-${signaling.starts + 1}") },
+            ),
             signaling,
             voice,
             platform,
@@ -471,15 +790,22 @@ class CallSessionControllerTests {
         var ends = 0
         var answers = 0
         var rejects = 0
+        var delivery: CallDeliveryStatus? = null
+        var deliveryFailure: Throwable? = null
+        var startGate: CompletableDeferred<StartedCall>? = null
         override suspend fun startOutgoing(request: OutgoingCallRequest): StartedCall {
             starts++
-            return StartedCall(CallId("call-$starts"), request.callee)
+            return startGate?.await() ?: StartedCall(CallId("call-$starts"), request.callee)
         }
         override suspend fun answer(callId: CallId) {
             answers++
             operationOrder += "answer"
         }
         override suspend fun reject(callId: CallId) { rejects++ }
+        override suspend fun deliveryStatus(callId: CallId): CallDeliveryStatus? {
+            deliveryFailure?.let { throw it }
+            return delivery
+        }
         override suspend fun end(callId: CallId, reason: CallTerminationReason) { ends++ }
     }
 
@@ -490,12 +816,25 @@ class CallSessionControllerTests {
         var leaves = 0
         var interruptions = 0
         var recoveries = 0
+        var leaveGate: CompletableDeferred<Unit>? = null
+        var leaveFailure: Throwable? = null
+        val leaveFailures = ArrayDeque<Throwable?>()
+        var currentGeneration = 0L
+            private set
         val mutes = mutableListOf<Boolean>()
         override suspend fun join(roomId: String) {
             joinCount++
+            currentGeneration += 1
+            mutable.value = mutable.value.copy(generation = currentGeneration)
             operationOrder += "join"
         }
-        override suspend fun leave() { leaves++ }
+        override suspend fun leave() {
+            leaves++
+            leaveGate?.await()
+            leaveGate = null
+            val failure = if (leaveFailures.isEmpty()) leaveFailure else leaveFailures.removeFirst()
+            failure?.let { throw it }
+        }
         override suspend fun setMuted(muted: Boolean) { mutes += muted }
         override suspend fun signalingInterrupted() { interruptions++ }
         override suspend fun signalingRecovered() { recoveries++ }
@@ -513,19 +852,31 @@ class CallSessionControllerTests {
                 ),
             )
         }
+        fun emitForGeneration(generation: Long, state: VoiceRoomState) {
+            mutable.value = mutable.value.copy(state = state, generation = generation)
+        }
     }
 
-    private class FakePlatform(private val operationOrder: MutableList<String>) : CallPlatformLifecycle {
+    private class FakePlatform(
+        private val operationOrder: MutableList<String>,
+        override val strictOwnerTargeting: Boolean = false,
+    ) : CallPlatformLifecycle {
         val events = MutableSharedFlow<CallPlatformAction>(extraBufferCapacity = 2)
         override val actions = events
+        val targetedEvents = MutableSharedFlow<TargetedCallPlatformAction>(extraBufferCapacity = 8)
+        override val targetedActions = targetedEvents
         var activeCount = 0
         var endCount = 0
         var presentCount = 0
         var startCount = 0
         var failStart = false
         var appliedRoute: CallAudioRoute? = null
+        var endResult = CallCleanupResult.Succeeded
+        val endResults = ArrayDeque<CallCleanupResult>()
         val endReasons = mutableListOf<CallTerminationReason>()
         val ringbackEvents = mutableListOf<Boolean>()
+        val targetedEndOwners = mutableListOf<CallOwner>()
+        val mediaCleanup = mutableListOf<CallCleanupResult>()
         override fun setRingback(active: Boolean) { ringbackEvents += active }
         override suspend fun presentIncoming(callId: CallId, participant: CallParticipant) {
             presentCount++
@@ -540,6 +891,16 @@ class CallSessionControllerTests {
         override suspend fun end(reason: CallTerminationReason) {
             endCount++
             endReasons += reason
+        }
+        override suspend fun end(
+            owner: CallOwner,
+            reason: CallTerminationReason,
+            mediaCleanup: CallCleanupResult,
+        ): CallCleanupResult {
+            targetedEndOwners += owner
+            this.mediaCleanup += mediaCleanup
+            end(reason)
+            return if (endResults.isEmpty()) endResult else endResults.removeFirst()
         }
     }
 }

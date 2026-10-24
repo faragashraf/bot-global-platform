@@ -28,10 +28,15 @@ import androidx.core.content.ContextCompat
 import com.botglobal.mobile.platform.calling.CallAudioRoute
 import com.botglobal.mobile.platform.calling.CallDirection
 import com.botglobal.mobile.platform.calling.CallId
+import com.botglobal.mobile.platform.calling.CallOwner
 import com.botglobal.mobile.platform.calling.CallParticipant
 import com.botglobal.mobile.platform.calling.CallPlatformAction
 import com.botglobal.mobile.platform.calling.CallPlatformLifecycle
+import com.botglobal.mobile.platform.calling.CallCleanupResult
+import com.botglobal.mobile.platform.calling.TargetedCallPlatformAction
 import com.botglobal.mobile.platform.calling.CallTerminationReason
+import com.botglobal.mobile.platform.voice.AudioRouteCleanupResult
+import com.botglobal.mobile.platform.voice.AudioRouteLease
 import com.botglobal.nqrb.MainActivity
 import com.botglobal.nqrb.NqrbApplication
 import com.botglobal.nqrb.R
@@ -41,31 +46,57 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class AndroidCallPlatformLifecycle(
     private val application: NqrbApplication,
 ) : CallPlatformLifecycle {
+    override val strictOwnerTargeting = true
+    override val confirmsIncomingPresentation = true
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val mutableActions = MutableSharedFlow<CallPlatformAction>(extraBufferCapacity = 8)
-    override val actions = mutableActions.asSharedFlow()
-    private val ended = AtomicBoolean(true)
-    private var control: CallControlScope? = null
+    private val mutableTargetedActions = MutableSharedFlow<TargetedCallPlatformAction>(extraBufferCapacity = 16)
+    override val targetedActions = mutableTargetedActions.asSharedFlow()
     private var callsManager: CallsManager? = null
-    private var endpointSnapshot: List<CallEndpointCompat> = emptyList()
-    private var currentRouteSnapshot = CallAudioRoute.System
+    private val nativeHandover = Mutex()
+    private val records = linkedMapOf<CallOwner, OwnerRecord>()
+    @Volatile private var publishedOwner: CallOwner? = null
     private val incomingRingtone = NqrbRingtonePlayer(application)
-    private var ringbackPlayer: MediaPlayer? = null
-    private var currentDirection: CallDirection? = null
-    private var connectedFeedbackGiven = false
+
+    private class OwnerRecord(
+        val owner: CallOwner,
+        val participant: CallParticipant,
+        val direction: CallDirection,
+    ) {
+        val ended = AtomicBoolean(false)
+        @Volatile var control: CallControlScope? = null
+        @Volatile var telecomJob: Job? = null
+        @Volatile var endpointCollector: Job? = null
+        @Volatile var availableCollector: Job? = null
+        @Volatile var endpointSnapshot: List<CallEndpointCompat> = emptyList()
+        @Volatile var currentRouteSnapshot = CallAudioRoute.System
+        @Volatile var ringbackPlayer: MediaPlayer? = null
+        @Volatile var connectedFeedbackGiven = false
+        @Volatile var nativeAcquired = false
+        @Volatile var nativeCleanup = AudioRouteCleanupResult.Unknown
+        @Volatile var nativeDisconnectCallback = false
+        @Volatile var retainedWorkSettled = false
+        @Volatile var retainedWorkFailed = false
+        @Volatile var mediaCleanup = CallCleanupResult.Unknown
+        @Volatile var finalized = false
+    }
 
     init {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -75,92 +106,107 @@ class AndroidCallPlatformLifecycle(
         }
     }
 
-    override suspend fun start(callId: CallId, participant: CallParticipant, direction: CallDirection) {
-        try {
-            startPlatformCall(participant, direction)
-        } catch (error: Throwable) {
-            Log.e(LogTag, "Android call setup failed type=${error::class.simpleName}", error)
-            throw error
+    override suspend fun start(callId: CallId, participant: CallParticipant, direction: CallDirection) = Unit
+    override suspend fun presentIncoming(callId: CallId, participant: CallParticipant) = Unit
+
+    override suspend fun start(
+        owner: CallOwner,
+        callId: CallId,
+        participant: CallParticipant,
+        direction: CallDirection,
+    ) {
+        nativeHandover.withLock {
+            val record = acquireRecordLocked(owner, participant, direction)
+            publish(owner)
+            setRingback(owner, false)
+            if (isPublished(owner)) incomingRingtone.stop()
+            NqrbOngoingCallService.start(application, owner, participant.displayName)
+            NqrbIncomingCallNotification.clear(application, owner)
+            if (direction != CallDirection.Incoming || record.telecomJob == null) {
+                registerOptionalTelecomCall(record)
+            }
         }
     }
 
-    override suspend fun presentIncoming(callId: CallId, participant: CallParticipant) {
-        try {
-            currentDirection = CallDirection.Incoming
-            connectedFeedbackGiven = false
-            ended.set(false)
+    override suspend fun presentIncoming(owner: CallOwner, callId: CallId, participant: CallParticipant) {
+        nativeHandover.withLock {
+            val record = acquireRecordLocked(owner, participant, CallDirection.Incoming)
+            publish(owner)
             val notificationVisible = runCatching {
-                NqrbIncomingCallNotification.show(application, callId, participant.displayName)
+                NqrbIncomingCallNotification.show(application, owner, callId, participant.displayName)
             }.onFailure { error ->
                 Log.w(LogTag, "incoming notification skipped type=${error::class.simpleName}")
             }.getOrDefault(false)
-            if (notificationVisible) {
-                val setting = NqrbRingtoneSettings(AndroidPreferenceStore(application, NqrbOngoingCallService.RingtonePreferences))
+            if (notificationVisible && isPublished(owner)) {
+                val setting = NqrbRingtoneSettings(
+                    AndroidPreferenceStore(application, NqrbOngoingCallService.RingtonePreferences),
+                )
                 runCatching {
                     incomingRingtone.play(setting.selection.value, looping = true, deviceToneUri = setting.deviceToneUri)
                 }.onFailure { error ->
                     Log.w(LogTag, "incoming ringtone skipped type=${error::class.simpleName}")
                 }
             }
-            registerOptionalTelecomCall(participant, CallDirection.Incoming)
-        } catch (error: Throwable) {
-            Log.e(LogTag, "Android incoming call presentation failed type=${error::class.simpleName}", error)
-            incomingRingtone.stop()
-            NqrbIncomingCallNotification.clear(application)
-            throw error
+            registerOptionalTelecomCall(record)
         }
     }
 
-    private suspend fun startPlatformCall(participant: CallParticipant, direction: CallDirection) {
-        ended.set(false)
-        currentDirection = direction
-        connectedFeedbackGiven = false
-        setRingback(false)
-        incomingRingtone.stop()
-        NqrbOngoingCallService.start(application, participant.displayName)
-        NqrbIncomingCallNotification.clear(application)
-        if (direction == CallDirection.Incoming && control != null) return
-        registerOptionalTelecomCall(participant, direction)
+    private suspend fun acquireRecordLocked(
+        owner: CallOwner,
+        participant: CallParticipant,
+        direction: CallDirection,
+    ): OwnerRecord {
+        synchronized(records) { records[owner] }?.let { return it }
+        check(application.audioRouteOwnership.reserveCall(owner.audioLease())) {
+            "call_audio_ownership_unavailable"
+        }
+        return OwnerRecord(owner, participant, direction).also { record ->
+            synchronized(records) { records[owner] = record }
+        }
     }
 
-    private suspend fun registerOptionalTelecomCall(participant: CallParticipant, direction: CallDirection) {
+    private suspend fun registerOptionalTelecomCall(record: OwnerRecord) {
+        if (record.telecomJob != null) return
         try {
-            startTelecomCall(participant, direction)
+            startTelecomCall(record)
         } catch (timeout: TimeoutCancellationException) {
-            Log.w(LogTag, "telecom ${direction.name.lowercase()} call timed out; in-app call remains available")
+            Log.w(LogTag, "telecom ${record.direction.name.lowercase()} call timed out; cleanup remains unknown")
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            // The foreground service, notification and in-app answer work without Telecom.
-            Log.w(LogTag, "telecom ${direction.name.lowercase()} call unavailable type=${error::class.simpleName}")
+            Log.w(LogTag, "telecom ${record.direction.name.lowercase()} call unavailable type=${error::class.simpleName}")
         }
     }
 
-    private suspend fun startTelecomCall(participant: CallParticipant, direction: CallDirection) {
-        // API 24/25 has no self-managed Telecom call API. The foreground call service
-        // and the NQRB signaling controller still support a basic voice call.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    private suspend fun startTelecomCall(record: OwnerRecord) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            record.retainedWorkSettled = true
+            record.nativeCleanup = AudioRouteCleanupResult.Succeeded
+            return
+        }
         val ready = CompletableDeferred<Unit>()
-        val telecomJob = scope.launch {
-            runCatching {
-                Log.i(LogTag, "telecom registration requested direction=${direction.name.lowercase()}")
+        val telecomJob = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                Log.i(LogTag, "telecom registration requested direction=${record.direction.name.lowercase()}")
                 requireNotNull(callsManager).addCall(
                     CallAttributesCompat(
-                        displayName = participant.displayName,
+                        displayName = record.participant.displayName,
                         address = Uri.fromParts("nqrb", "call", null),
-                        direction = if (direction == CallDirection.Outgoing) {
+                        direction = if (record.direction == CallDirection.Outgoing) {
                             CallAttributesCompat.DIRECTION_OUTGOING
                         } else CallAttributesCompat.DIRECTION_INCOMING,
                         callType = CallAttributesCompat.CALL_TYPE_AUDIO_CALL,
                         callCapabilities = 0,
                     ),
                     onAnswer = {
-                        Log.i(LogTag, "telecom answer requested")
-                        mutableActions.emit(CallPlatformAction.Answer)
+                        mutableTargetedActions.emit(TargetedCallPlatformAction(record.owner, CallPlatformAction.Answer))
                     },
                     onDisconnect = {
-                        Log.i(LogTag, "telecom disconnect code=${it.code}")
-                        mutableActions.emit(if (it.code == DisconnectCause.REJECTED) CallPlatformAction.Reject else CallPlatformAction.End)
+                        record.nativeDisconnectCallback = true
+                        mutableTargetedActions.emit(TargetedCallPlatformAction(
+                            record.owner,
+                            if (it.code == DisconnectCause.REJECTED) CallPlatformAction.Reject else CallPlatformAction.End,
+                        ))
                         if (!ready.isCompleted) ready.complete(Unit)
                     },
                     onSetActive = { },
@@ -168,44 +214,61 @@ class AndroidCallPlatformLifecycle(
                     // Termination is authoritative only through disconnect/reject.
                     onSetInactive = { },
                 ) {
-                    control = this
-                    Log.i(LogTag, "telecom call control acquired")
+                    record.control = this
+                    record.nativeAcquired = true
                     if (!ready.isCompleted) ready.complete(Unit)
-                    launch {
+                    record.endpointCollector = launch {
                         currentCallEndpoint.collect { endpoint ->
-                            currentRouteSnapshot = endpoint.toDomainRoute()
-                            mutableActions.emit(CallPlatformAction.RouteChanged(currentRouteSnapshot))
+                            record.currentRouteSnapshot = endpoint.toDomainRoute()
+                            mutableTargetedActions.emit(TargetedCallPlatformAction(
+                                record.owner,
+                                CallPlatformAction.RouteChanged(record.currentRouteSnapshot),
+                            ))
                         }
                     }
-                    launch {
+                    record.availableCollector = launch {
                         availableEndpoints.collect { endpoints ->
-                            endpointSnapshot = endpoints
+                            record.endpointSnapshot = endpoints
                             val routes = endpoints.mapTo(linkedSetOf()) { it.toDomainRoute() }
-                            Log.i(LogTag, "telecom routes available=${routes.joinToString { it.name.lowercase() }}")
-                            mutableActions.emit(
+                            mutableTargetedActions.emit(TargetedCallPlatformAction(
+                                record.owner,
                                 CallPlatformAction.AvailableRoutesChanged(routes),
-                            )
+                            ))
                         }
                     }
                 }
-            }.onFailure { error ->
-                Log.w(LogTag, "telecom call scope failed type=${error::class.simpleName}")
+                if (!record.ended.get()) {
+                    record.nativeCleanup = AudioRouteCleanupResult.Succeeded
+                }
+            } catch (error: Throwable) {
+                record.retainedWorkFailed = record.nativeAcquired
+                if (!record.nativeAcquired) record.nativeCleanup = AudioRouteCleanupResult.Succeeded
                 if (!ready.isCompleted) ready.completeExceptionally(error)
+            } finally {
+                record.retainedWorkSettled = true
+                tryFinalize(record)
             }
         }
+        record.telecomJob = telecomJob
+        telecomJob.start()
         try {
             withTimeout(5_000) { ready.await() }
         } catch (error: Throwable) {
-            telecomJob.cancel()
+            telecomJob.cancelAndJoin()
             throw error
         }
     }
 
     override suspend fun markActive() {
-        if (ended.get()) return
-        setRingback(false)
-        if (currentDirection == CallDirection.Outgoing && !connectedFeedbackGiven) {
-            connectedFeedbackGiven = true
+        publishedOwner?.let { markActive(it) }
+    }
+
+    override suspend fun markActive(owner: CallOwner) {
+        val record = record(owner) ?: return
+        if (record.ended.get() || !isPublished(owner)) return
+        setRingback(owner, false)
+        if (record.direction == CallDirection.Outgoing && !record.connectedFeedbackGiven) {
+            record.connectedFeedbackGiven = true
             runCatching {
                 val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     application.getSystemService(VibratorManager::class.java)?.defaultVibrator
@@ -216,18 +279,23 @@ class AndroidCallPlatformLifecycle(
                 vibrator?.vibrate(VibrationEffect.createOneShot(90, VibrationEffect.DEFAULT_AMPLITUDE))
             }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) control?.setActive()
-        NqrbOngoingCallService.markActive(application)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) record.control?.setActive()
+        NqrbOngoingCallService.markActive(application, owner)
     }
 
     override fun setRingback(active: Boolean) {
+        publishedOwner?.let { setRingback(it, active) }
+    }
+
+    override fun setRingback(owner: CallOwner, active: Boolean) {
+        val record = record(owner) ?: return
         if (!active) {
-            ringbackPlayer?.runCatching { stop() }
-            ringbackPlayer?.release()
-            ringbackPlayer = null
+            record.ringbackPlayer?.runCatching { stop() }
+            record.ringbackPlayer?.release()
+            record.ringbackPlayer = null
             return
         }
-        if (ended.get() || ringbackPlayer != null) return
+        if (!isPublished(owner) || record.ended.get() || record.ringbackPlayer != null) return
         runCatching {
             val attributes = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
@@ -236,35 +304,51 @@ class AndroidCallPlatformLifecycle(
             MediaPlayer.create(application, R.raw.nqrb_ringback, attributes, 0)?.also {
                 it.isLooping = true
                 it.start()
-                ringbackPlayer = it
+                record.ringbackPlayer = it
             }
         }.onFailure { Log.w(LogTag, "ringback unavailable type=${it::class.simpleName}") }
     }
 
     override suspend fun requestRoute(route: CallAudioRoute): CallAudioRoute {
+        val owner = publishedOwner ?: return CallAudioRoute.System
+        return requestRoute(owner, route)
+    }
+
+    override suspend fun requestRoute(owner: CallOwner, route: CallAudioRoute): CallAudioRoute {
+        val record = record(owner) ?: return CallAudioRoute.System
+        if (!isPublished(owner)) return record.currentRouteSnapshot
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return CallAudioRoute.System
-        val callControl = control ?: return CallAudioRoute.System
-        val endpoint = endpointSnapshot.firstOrNull { it.toDomainRoute() == route } ?: run {
-            Log.i(LogTag, "telecom route unavailable requested=${route.name.lowercase()} current=${currentRouteSnapshot.name.lowercase()}")
-            return currentRouteSnapshot
+        val callControl = record.control ?: return CallAudioRoute.System
+        val endpoint = record.endpointSnapshot.firstOrNull { it.toDomainRoute() == route } ?: run {
+            return record.currentRouteSnapshot
         }
         val result = runCatching { callControl.requestEndpointChange(endpoint) }.getOrNull()
-        if (result !is CallControlResult.Success) {
-            Log.i(LogTag, "telecom route request rejected requested=${route.name.lowercase()}")
-            return currentRouteSnapshot
-        }
+        if (result !is CallControlResult.Success) return record.currentRouteSnapshot
         val applied = withTimeoutOrNull(1_500) {
             callControl.currentCallEndpoint.first { it.toDomainRoute() == route }.toDomainRoute()
-        } ?: currentRouteSnapshot
-        Log.i(LogTag, "telecom route applied=${applied.name.lowercase()}")
+        } ?: record.currentRouteSnapshot
         return applied
     }
 
     override suspend fun end(reason: CallTerminationReason) {
-        setRingback(false)
-        if (!ended.compareAndSet(false, true)) return
-        incomingRingtone.stop()
-        Log.i(LogTag, "telecom disconnect requested reason=${reason.name.lowercase()}")
+        val owner = publishedOwner ?: return
+        end(owner, reason, CallCleanupResult.Unknown)
+    }
+
+    override suspend fun end(
+        owner: CallOwner,
+        reason: CallTerminationReason,
+        mediaCleanup: CallCleanupResult,
+    ): CallCleanupResult = nativeHandover.withLock {
+        val record = record(owner) ?: return CallCleanupResult.Succeeded
+        record.mediaCleanup = mediaCleanup
+        setRingback(owner, false)
+        if (isPublished(owner)) incomingRingtone.stop()
+        if (!record.ended.compareAndSet(false, true)) {
+            return if (tryFinalize(record)) CallCleanupResult.Succeeded else CallCleanupResult.Unknown
+        }
+        record.endpointCollector?.cancelAndJoin()
+        record.availableCollector?.cancelAndJoin()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val cause = when (reason) {
                 CallTerminationReason.Rejected -> DisconnectCause.REJECTED
@@ -274,16 +358,73 @@ class AndroidCallPlatformLifecycle(
                 CallTerminationReason.Local -> DisconnectCause.LOCAL
                 CallTerminationReason.Cancelled, CallTerminationReason.Missed, CallTerminationReason.Expired -> DisconnectCause.CANCELED
             }
-            runCatching { control?.disconnect(DisconnectCause(cause)) }
+            val callControl = record.control
+            if (callControl == null && !record.nativeAcquired) {
+                val telecomJob = record.telecomJob
+                if (telecomJob != null && !telecomJob.isCompleted) {
+                    telecomJob.cancelAndJoin()
+                }
+                record.retainedWorkSettled = true
+                record.nativeCleanup = AudioRouteCleanupResult.Succeeded
+            } else {
+                val result = runCatching { callControl?.disconnect(DisconnectCause(cause)) }.getOrNull()
+                record.nativeCleanup = if (result is CallControlResult.Success) {
+                    AudioRouteCleanupResult.Succeeded
+                } else AudioRouteCleanupResult.Unknown
+            }
+        } else {
+            record.retainedWorkSettled = true
+            record.nativeCleanup = AudioRouteCleanupResult.Succeeded
         }
-        control = null
-        endpointSnapshot = emptyList()
-        currentRouteSnapshot = CallAudioRoute.System
-        currentDirection = null
-        mutableActions.tryEmit(CallPlatformAction.AvailableRoutesChanged(emptySet()))
-        NqrbIncomingCallNotification.clear(application)
-        NqrbOngoingCallService.stop(application)
+        record.control = null
+        mutableTargetedActions.tryEmit(TargetedCallPlatformAction(
+            owner,
+            CallPlatformAction.AvailableRoutesChanged(emptySet()),
+        ))
+        NqrbIncomingCallNotification.clear(application, owner)
+        NqrbOngoingCallService.stop(application, owner)
+        if (publishedOwner == owner) {
+            publishedOwner = null
+        }
+        record.telecomJob?.takeUnless { it.isCompleted }?.let { job ->
+            withTimeoutOrNull(1_500) { job.join() }
+        }
+        return if (tryFinalize(record)) CallCleanupResult.Succeeded else CallCleanupResult.Unknown
     }
+
+    private suspend fun tryFinalize(record: OwnerRecord): Boolean {
+        if (record.finalized) return true
+        if (!record.ended.get()) return false
+        if (!record.retainedWorkSettled) return false
+        val native = if (!record.retainedWorkFailed &&
+            (record.nativeCleanup == AudioRouteCleanupResult.Succeeded || record.nativeDisconnectCallback)
+        ) {
+            AudioRouteCleanupResult.Succeeded
+        } else AudioRouteCleanupResult.Unknown
+        val media = if (record.mediaCleanup == CallCleanupResult.Succeeded) {
+            AudioRouteCleanupResult.Succeeded
+        } else AudioRouteCleanupResult.Unknown
+        val result = application.audioRouteOwnership.completeCall(record.owner.audioLease(), native, media)
+        if (result == AudioRouteCleanupResult.Succeeded) {
+            record.finalized = true
+            synchronized(records) {
+                if (records[record.owner] === record) records.remove(record.owner)
+            }
+            if (publishedOwner == record.owner) {
+                publishedOwner = null
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun publish(owner: CallOwner) = synchronized(PresentationLock) {
+        publishedOwner = owner
+        ActiveOwner = owner
+    }
+    private fun isPublished(owner: CallOwner) = synchronized(PresentationLock) { publishedOwner == owner }
+    private fun record(owner: CallOwner): OwnerRecord? = synchronized(records) { records[owner] }
+    private fun CallOwner.audioLease() = AudioRouteLease("call-$value")
 
     @RequiresApi(Build.VERSION_CODES.O)
     private fun CallEndpointCompat.toDomainRoute(): CallAudioRoute = when (type) {
@@ -294,44 +435,53 @@ class AndroidCallPlatformLifecycle(
         else -> CallAudioRoute.System
     }
 
-    private companion object {
+    companion object {
         const val LogTag = "NqrbCalling"
+        private val PresentationLock = Any()
+        @Volatile private var ActiveOwner: CallOwner? = null
+        internal fun isOwnerCurrent(owner: CallOwner) = synchronized(PresentationLock) { ActiveOwner == owner }
+        internal fun stopServiceIfCurrent(context: Context, owner: CallOwner): Boolean =
+            synchronized(PresentationLock) {
+                if (ActiveOwner != owner) return@synchronized false
+                context.stopService(Intent(context, NqrbOngoingCallService::class.java))
+                ActiveOwner = null
+                true
+            }
     }
 }
 
 private object NqrbIncomingCallNotification {
-    fun show(context: Context, callId: CallId, displayName: String): Boolean {
+    @Volatile private var currentOwner: CallOwner? = null
+
+    fun show(context: Context, owner: CallOwner, callId: CallId, displayName: String): Boolean {
         val notificationManager = context.getSystemService(NotificationManager::class.java)
         createNotificationChannel(context, notificationManager)
         if (!notificationManager.areNotificationsEnabled() ||
             (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                 notificationManager.getNotificationChannel(NqrbOngoingCallService.IncomingChannelId)?.importance == NotificationManager.IMPORTANCE_NONE)
         ) return false
+        currentOwner = owner
         notificationManager.notify(
             NqrbOngoingCallService.IncomingNotificationId,
-            incomingNotification(context, callId, displayName),
+            incomingNotification(context, owner, callId, displayName),
         )
         return true
     }
 
-    fun clear(context: Context) {
+    fun clear(context: Context, owner: CallOwner) {
+        if (currentOwner != owner) return
+        currentOwner = null
         context.getSystemService(NotificationManager::class.java)
             .cancel(NqrbOngoingCallService.IncomingNotificationId)
     }
 
-    private fun incomingNotification(context: Context, callId: CallId, displayName: String): Notification {
-        val openIntent = PendingIntent.getActivity(
-            context,
-            10,
-            Intent(context, MainActivity::class.java).addFlags(
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP,
-            ),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val answer = callAction(context, NqrbOngoingCallService.ActionAnswerCall, callId, 11)
-        val reject = callAction(context, NqrbOngoingCallService.ActionRejectCall, callId, 12)
+    private fun incomingNotification(context: Context, owner: CallOwner, callId: CallId, displayName: String): Notification {
+        val openIntent = incomingCallActivity(context, owner, 10)
+        val fullScreenIntent = incomingCallActivity(context, owner, 13)
+        val answer = callAction(context, owner, NqrbOngoingCallService.ActionAnswerCall, callId, 11)
+        val reject = callAction(context, owner, NqrbOngoingCallService.ActionRejectCall, callId, 12)
         val builder = notificationBuilder(context, NqrbOngoingCallService.IncomingChannelId)
-            .setSmallIcon(R.drawable.ic_nqrb_launcher)
+            .setSmallIcon(R.drawable.ic_nqrb_notification)
             .setContentTitle(context.getString(R.string.incoming_call_title))
             .setContentText(displayName)
             .setContentIntent(openIntent)
@@ -339,6 +489,7 @@ private object NqrbIncomingCallNotification {
             .setOngoing(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setPriority(Notification.PRIORITY_MAX)
+            .setFullScreenIntent(fullScreenIntent, true)
             .setShowWhen(true)
             .setWhen(System.currentTimeMillis())
             .addAction(Notification.Action.Builder(null, context.getString(R.string.reject_call), reject).build())
@@ -346,12 +497,24 @@ private object NqrbIncomingCallNotification {
         return builder.build()
     }
 
-    private fun callAction(context: Context, action: String, callId: CallId, requestCode: Int) = PendingIntent.getBroadcast(
+    private fun incomingCallActivity(context: Context, owner: CallOwner, requestCode: Int) = PendingIntent.getActivity(
         context,
-        requestCode,
+        requestCode xor owner.value.hashCode(),
+        Intent(context, MainActivity::class.java)
+            .setData(Uri.parse("nqrb://call/${Uri.encode(owner.value)}/open/$requestCode"))
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            .putExtra(NqrbOngoingCallService.ExtraShowOverLockScreen, true),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    private fun callAction(context: Context, owner: CallOwner, action: String, callId: CallId, requestCode: Int) = PendingIntent.getBroadcast(
+        context,
+        requestCode xor owner.value.hashCode(),
         Intent(context, NqrbCallActionReceiver::class.java)
             .setAction(action)
-            .putExtra(NqrbOngoingCallService.ExtraCallId, callId.value),
+            .setData(Uri.parse("nqrb://call/${Uri.encode(owner.value)}/action/$requestCode"))
+            .putExtra(NqrbOngoingCallService.ExtraCallId, callId.value)
+            .putExtra(NqrbOngoingCallService.ExtraCallOwner, owner.value),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
@@ -383,6 +546,7 @@ private object NqrbIncomingCallNotification {
 class NqrbOngoingCallService : Service() {
     private val notificationManager by lazy { getSystemService(NotificationManager::class.java) }
     private val ringtonePlayer by lazy { NqrbRingtonePlayer(this) }
+    private var currentOwner: CallOwner? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -391,10 +555,16 @@ class NqrbOngoingCallService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
-        if (action !in setOf(ActionStart, ActionActive)) {
-            stopSelf()
+        val ownerValue = intent?.getStringExtra(ExtraCallOwner)
+        val owner = ownerValue?.takeIf { it.isNotBlank() }?.let(::CallOwner)
+        if (action !in setOf(ActionStart, ActionActive) || owner == null ||
+            !AndroidCallPlatformLifecycle.isOwnerCurrent(owner) ||
+            action == ActionActive && currentOwner != owner
+        ) {
+            if (currentOwner == null) stopSelf(startId)
             return START_NOT_STICKY
         }
+        currentOwner = owner
         val displayName = intent?.getStringExtra(ExtraDisplayName).orEmpty().ifBlank {
             getSharedPreferences(Preferences, MODE_PRIVATE).getString(ExtraDisplayName, null) ?: getString(R.string.app_name)
         }
@@ -416,6 +586,7 @@ class NqrbOngoingCallService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        currentOwner = null
         ringtonePlayer.stop()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -435,14 +606,18 @@ class NqrbOngoingCallService : Service() {
             ),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val owner = requireNotNull(currentOwner)
         val endIntent = PendingIntent.getBroadcast(
             this,
-            1,
-            Intent(this, NqrbCallActionReceiver::class.java).setAction(ActionEndCall),
+            1 xor owner.value.hashCode(),
+            Intent(this, NqrbCallActionReceiver::class.java)
+                .setAction(ActionEndCall)
+                .setData(Uri.parse("nqrb://call/${Uri.encode(owner.value)}/action/end"))
+                .putExtra(ExtraCallOwner, owner.value),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val builder = notificationBuilder(ChannelId)
-            .setSmallIcon(R.drawable.ic_nqrb_launcher)
+            .setSmallIcon(R.drawable.ic_nqrb_notification)
             .setContentTitle(getString(R.string.ongoing_call_title))
             .setContentText(displayName)
             .setContentIntent(openIntent)
@@ -465,10 +640,11 @@ class NqrbOngoingCallService : Service() {
     }
 
     private fun incomingNotification(displayName: String): Notification {
-        val answer = callAction(ActionAnswerCall, 2)
-        val reject = callAction(ActionRejectCall, 3)
+        val owner = requireNotNull(currentOwner)
+        val answer = callAction(owner, ActionAnswerCall, 2)
+        val reject = callAction(owner, ActionRejectCall, 3)
         val builder = notificationBuilder(IncomingChannelId)
-            .setSmallIcon(R.drawable.ic_nqrb_launcher)
+            .setSmallIcon(R.drawable.ic_nqrb_notification)
             .setContentTitle(getString(R.string.incoming_call_title))
             .setContentText(displayName)
             .setCategory(Notification.CATEGORY_CALL)
@@ -485,8 +661,11 @@ class NqrbOngoingCallService : Service() {
         return builder.build()
     }
 
-    private fun callAction(action: String, requestCode: Int) = PendingIntent.getBroadcast(
-        this, requestCode, Intent(this, NqrbCallActionReceiver::class.java).setAction(action),
+    private fun callAction(owner: CallOwner, action: String, requestCode: Int) = PendingIntent.getBroadcast(
+        this, requestCode xor owner.value.hashCode(), Intent(this, NqrbCallActionReceiver::class.java)
+            .setAction(action)
+            .setData(Uri.parse("nqrb://call/${Uri.encode(owner.value)}/action/$requestCode"))
+            .putExtra(ExtraCallOwner, owner.value),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
     @Suppress("DEPRECATION")
@@ -528,6 +707,8 @@ class NqrbOngoingCallService : Service() {
         const val ActionRejectCall = "com.botglobal.nqrb.action.REJECT_CALL"
         const val IncomingChannelId = "nqrb_incoming_calls_app_tone"
         const val ExtraCallId = "call_id"
+        const val ExtraCallOwner = "call_owner"
+        const val ExtraShowOverLockScreen = "show_over_lock_screen"
         const val RingtonePreferences = "nqrb_ringtone"
         private const val ActionStart = "com.botglobal.nqrb.action.START_ONGOING_CALL"
         private const val ActionActive = "com.botglobal.nqrb.action.ACTIVE_CALL"
@@ -535,22 +716,28 @@ class NqrbOngoingCallService : Service() {
         private const val ExtraIncoming = "incoming"
         private const val Preferences = "nqrb_call_presentation"
 
-        fun start(context: Context, displayName: String) {
+        fun start(context: Context, owner: CallOwner, displayName: String) {
             ContextCompat.startForegroundService(
                 context,
                 Intent(context, NqrbOngoingCallService::class.java)
                     .setAction(ActionStart)
+                    .putExtra(ExtraCallOwner, owner.value)
                     .putExtra(ExtraDisplayName, displayName)
                     .putExtra(ExtraIncoming, false),
             )
         }
 
-        fun markActive(context: Context) {
-            ContextCompat.startForegroundService(context, Intent(context, NqrbOngoingCallService::class.java).setAction(ActionActive))
+        fun markActive(context: Context, owner: CallOwner) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, NqrbOngoingCallService::class.java)
+                    .setAction(ActionActive)
+                    .putExtra(ExtraCallOwner, owner.value),
+            )
         }
 
-        fun stop(context: Context) {
-            context.stopService(Intent(context, NqrbOngoingCallService::class.java))
+        fun stop(context: Context, owner: CallOwner) {
+            AndroidCallPlatformLifecycle.stopServiceIfCurrent(context, owner)
         }
 
         fun clearStoredPresentation(context: Context) {
@@ -562,14 +749,18 @@ class NqrbOngoingCallService : Service() {
 class NqrbCallActionReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action !in setOf(NqrbOngoingCallService.ActionEndCall, NqrbOngoingCallService.ActionAnswerCall, NqrbOngoingCallService.ActionRejectCall)) return
+        val owner = intent.getStringExtra(NqrbOngoingCallService.ExtraCallOwner)
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::CallOwner)
+            ?: return
         val pending = goAsync()
         val application = context.applicationContext as NqrbApplication
         CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
             runCatching {
                 when (intent.action) {
-                    NqrbOngoingCallService.ActionAnswerCall -> application.callRuntime.session.acceptIncoming()
-                    NqrbOngoingCallService.ActionRejectCall -> application.callRuntime.session.rejectIncoming()
-                    else -> application.callRuntime.session.end(CallTerminationReason.Local)
+                    NqrbOngoingCallService.ActionAnswerCall -> application.callRuntime.session.acceptIncoming(owner)
+                    NqrbOngoingCallService.ActionRejectCall -> application.callRuntime.session.rejectIncoming(owner)
+                    else -> application.callRuntime.session.end(owner, CallTerminationReason.Local)
                 }
             }
             pending.finish()

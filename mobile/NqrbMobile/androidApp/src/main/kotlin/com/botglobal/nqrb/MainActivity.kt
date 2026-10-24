@@ -13,6 +13,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.app.NotificationManager
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -90,11 +91,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        configureIncomingCallPresentation(intent)
         enableEdgeToEdge()
         val nqrbApplication = application as NqrbApplication
         val sessionVault = nqrbApplication.sessionVault
         val appearanceStore = AndroidPreferenceStore(this, "nqrb_appearance")
         val reviewStore = AndroidPreferenceStore(this, "nqrb_review")
+        val chatPreferenceStore = AndroidPreferenceStore(this, "nqrb_chat")
         val savedAppearance = AppearancePreference.entries.firstOrNull {
             it.name == appearanceStore.string(AppearancePreferenceKey)
         } ?: AppearancePreference.Light
@@ -114,12 +118,19 @@ class MainActivity : ComponentActivity() {
                 AndroidPreferenceStore(this, NqrbOngoingCallService.RingtonePreferences),
             ),
             callActivity = nqrbApplication.callActivity,
+            chat = nqrbApplication.chat,
+            chatVoiceRecorder = nqrbApplication.chatVoiceRecorder,
+            chatVoicePlayer = nqrbApplication.chatVoicePlayer,
             notificationInbox = nqrbApplication.notificationInbox,
             push = nqrbApplication.firebaseMessagingRuntime,
             accountDeletion = nqrbApplication.accountDeletionApi,
             accountProfile = nqrbApplication.identityApi,
             localAccountDataCleaner = nqrbApplication.localAccountDataCleaner,
             permissions = permissionController,
+            openMicrophoneSettings = {
+                startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")))
+            },
             reviews = ReviewCoordinator(
                 preferenceStore = reviewStore,
                 storageKey = "play_review_policy",
@@ -128,6 +139,7 @@ class MainActivity : ComponentActivity() {
                 nowMillis = System::currentTimeMillis,
             ),
             updatePolicy = nqrbApplication.identityApi,
+            chatPreferences = chatPreferenceStore,
             currentVersion = BuildConfig.VERSION_NAME,
             platform = "android",
         )
@@ -147,12 +159,15 @@ class MainActivity : ComponentActivity() {
         }
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networkCallback)
         handleInviteIntent(intent)
+        handleChatNotificationIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        configureIncomingCallPresentation(intent)
         handleInviteIntent(intent)
+        handleChatNotificationIntent(intent)
     }
 
     override fun onResume() {
@@ -183,7 +198,10 @@ class MainActivity : ComponentActivity() {
         true
     }.getOrDefault(false)
 
-    private companion object {
+    companion object {
+        internal const val ExtraNotificationDestination = "com.botglobal.nqrb.extra.NOTIFICATION_DESTINATION"
+        internal const val ExtraChatConversationId = "com.botglobal.nqrb.extra.CHAT_CONVERSATION_ID"
+        private const val ChatDestinationPrefix = "chat:"
         const val AppearancePreferenceKey = "appearance_preference"
     }
 
@@ -255,6 +273,44 @@ class MainActivity : ComponentActivity() {
         val uri = intent?.data ?: return
         if (uri.scheme == "nqrb" && uri.host == "invite") {
             uri.pathSegments.firstOrNull()?.let(appState::handleNqrbInviteLink)
+        }
+    }
+
+    private fun handleChatNotificationIntent(intent: Intent?) {
+        val conversationId = intent?.getStringExtra(ExtraChatConversationId)
+            ?.trim()
+            ?.takeIf(::isOpaqueUuid)
+            ?: intent?.getStringExtra(ExtraNotificationDestination)?.chatConversationId()
+            ?: return
+        appState.openChat(conversationId)
+    }
+
+    private fun String.chatConversationId(): String? =
+        takeIf { it.startsWith(ChatDestinationPrefix) }
+            ?.removePrefix(ChatDestinationPrefix)
+            ?.takeIf(::isOpaqueUuid)
+
+    private fun isOpaqueUuid(value: String) = runCatching { java.util.UUID.fromString(value) }.isSuccess
+
+    private fun configureIncomingCallPresentation(intent: Intent?) {
+        val showOverLockScreen =
+            intent?.getBooleanExtra(NqrbOngoingCallService.ExtraShowOverLockScreen, false) == true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(showOverLockScreen)
+            setTurnScreenOn(showOverLockScreen)
+        } else {
+            @Suppress("DEPRECATION")
+            if (showOverLockScreen) {
+                window.addFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+                )
+            } else {
+                window.clearFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+                )
+            }
         }
     }
 }

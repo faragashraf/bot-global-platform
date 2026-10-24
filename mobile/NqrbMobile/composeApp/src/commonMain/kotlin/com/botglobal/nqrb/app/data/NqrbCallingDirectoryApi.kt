@@ -4,6 +4,7 @@ import com.botglobal.mobile.platform.calling.CallableParticipant
 import com.botglobal.mobile.platform.calling.CallingDirectory
 import com.botglobal.mobile.platform.calling.CallingParticipantAvailability
 import com.botglobal.mobile.platform.identity.SessionVault
+import com.botglobal.mobile.platform.presence.PresenceEvidence
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
@@ -19,6 +20,7 @@ class NqrbCallingDirectoryApi(
     platformClient: HttpClient,
     private val apiBaseUrl: String,
     private val sessionVault: SessionVault,
+    private val nowEpochMillis: () -> Long = { kotlin.time.Clock.System.now().toEpochMilliseconds() },
 ) : CallingDirectory {
     private val client = platformClient.config {
         install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
@@ -34,7 +36,9 @@ class NqrbCallingDirectoryApi(
         if (response.status.value !in 200..299) {
             throw NqrbCallingDirectoryRequestException(response.status.value)
         }
-        return response.body<List<CallableParticipantDto>>()
+        val participants = response.body<List<CallableParticipantDto>>()
+        val receivedAt = nowEpochMillis()
+        return participants
             .map { participant ->
                 CallableParticipant(
                     membershipId = participant.membershipId,
@@ -42,11 +46,25 @@ class NqrbCallingDirectoryApi(
                     availability = runCatching {
                         CallingParticipantAvailability.valueOf(participant.availability)
                     }.getOrDefault(CallingParticipantAvailability.Offline),
+                    presenceEvidence = participant.presenceEvidence?.let { value ->
+                        runCatching { PresenceEvidence.valueOf(value) }.getOrDefault(PresenceEvidence.Unknown)
+                    } ?: PresenceEvidence.Unknown,
+                    presenceObservedAtEpochMillis = participant.presenceObservedAtUtc?.let(::parseEpochMillis)
+                        ?: receivedAt.takeIf {
+                            participant.presenceObservedAtUtc == null &&
+                                participant.availability == "Online" &&
+                                (participant.presenceEvidence == null || participant.presenceEvidence == "Unknown")
+                        },
+                    presenceFullyCovered = participant.presenceFullyCovered,
                 )
             }
     }
 
     private fun endpoint(path: String) = apiBaseUrl.trimEnd('/') + path
+
+    private fun parseEpochMillis(value: String): Long? = runCatching {
+        kotlin.time.Instant.parse(value).toEpochMilliseconds()
+    }.getOrNull()
 }
 
 class NqrbCallingDirectoryAuthenticationException : Exception()
@@ -58,4 +76,7 @@ private data class CallableParticipantDto(
     val membershipId: String,
     val displayName: String,
     val availability: String = "Offline",
+    val presenceEvidence: String? = null,
+    val presenceObservedAtUtc: String? = null,
+    val presenceFullyCovered: Boolean? = null,
 )

@@ -2,6 +2,7 @@ package com.botglobal.nqrb.app.ui
 
 data class NqrbStrings(
     val productName: String, val productNameArabic: String,
+    val welcomeProductName: String, val welcomeLoading: String,
     val heroEyebrow: String, val heroTitle: String, val heroBody: String,
     val foundationStatus: String, val foundationStatusBody: String,
     val primaryCallTitle: String, val primaryCallBody: String,
@@ -49,6 +50,9 @@ data class NqrbStrings(
     val retry: String, val microphoneTitle: String, val microphoneBody: String,
     val continueCall: String, val browseDuringCall: String, val returnToCall: String,
     val cancel: String, val connecting: String, val ringing: String,
+    val checkingAvailability: String, val tryingToReach: String, val waitingAfterReceipt: String,
+    val callUnavailable: String, val unableToReach: String, val availabilityUnverified: String, val noAnswer: String,
+    val incomingCall: String, val callEnded: String,
     val activeCall: String, val reconnecting: String, val endingCall: String, val callFailed: String,
     val mute: String, val unmute: String, val speaker: String, val earpiece: String, val audioRoute: String,
     val endCall: String,
@@ -81,12 +85,14 @@ data class NqrbStrings(
     val blockError: String, val blockedLabel: String, val blockedLoadError: String,
     val clearSearch: String, val showDetails: String, val hideDetails: String,
     val notificationsTitle: String, val notificationsDisabledBody: String, val openNotificationSettings: String,
+    val appVersion: String,
 )
 
 fun nqrbStrings(languageTag: String): NqrbStrings = if (languageTag.startsWith("ar")) ArabicStrings else EnglishStrings
 
 private val ArabicStrings = NqrbStrings(
     productName = "Nqrb", productNameArabic = "نقرب", heroEyebrow = "صوت يجمعنا",
+    welcomeProductName = "نقرب", welcomeLoading = "جارٍ بدء نقرب",
     heroTitle = "أقرب، أينما كنتم", heroBody = "تجربة اتصال صوتي صُممت لتكون واضحة، هادئة، وإنسانية.",
     foundationStatus = "اتصال آمن", foundationStatusBody = "الهوية والمكالمات وسجل نشاط الاتصال تعمل ضمن حسابك في نقرب.",
     primaryCallTitle = "اتصال مباشر", primaryCallBody = "مكان بسيط لاتصال صوتي بين شخصين.",
@@ -159,6 +165,15 @@ private val ArabicStrings = NqrbStrings(
     microphoneBody = "يحتاج نقرب إلى الميكروفون لإرسال صوتك، وإلى إظهار حالة المكالمة الجارية على نظام Android.",
     continueCall = "متابعة المكالمة", browseDuringCall = "تصفح التطبيق أثناء المكالمة", returnToCall = "العودة للمكالمة",
     cancel = "إلغاء", connecting = "جارٍ الاتصال", ringing = "في انتظار الرد",
+    checkingAvailability = "جارٍ التحقق من إمكانية الاتصال",
+    tryingToReach = "لم تصل المكالمة للطرف الآخر بعد",
+    waitingAfterReceipt = "تم الوصول إليه · في انتظار الرد",
+    callUnavailable = "غير متاح حاليًا",
+    unableToReach = "تعذّر الوصول إليه هذه المرة",
+    availabilityUnverified = "الحالة غير مؤكدة الآن",
+    noAnswer = "لم يتم الرد",
+    incomingCall = "مكالمة واردة",
+    callEnded = "انتهت المكالمة",
     activeCall = "مكالمة جارية", reconnecting = "جارٍ استعادة الاتصال", endingCall = "جارٍ إنهاء المكالمة",
     callFailed = "تعذّر بدء المكالمة", mute = "كتم", unmute = "إلغاء الكتم", speaker = "مكبر الصوت",
     earpiece = "سماعة الهاتف", audioRoute = "مسار الصوت", endCall = "إنهاء المكالمة", answerCall = "رد", declineCall = "رفض",
@@ -207,10 +222,12 @@ private val ArabicStrings = NqrbStrings(
     clearSearch = "مسح البحث", showDetails = "عرض التفاصيل", hideDetails = "إخفاء التفاصيل",
     notificationsTitle = "تنبيهات المكالمات", notificationsDisabledBody = "إشعارات نقرب متوقفة على هذا الهاتف. فعّلها من إعدادات الهاتف لاستقبال رنين المكالمات والتطبيق مغلق.",
     openNotificationSettings = "فتح إعدادات الإشعارات",
+    appVersion = "إصدار التطبيق",
 )
 
 private val EnglishStrings = NqrbStrings(
     productName = "Nqrb", productNameArabic = "نقرب", heroEyebrow = "VOICE THAT BRINGS US CLOSER",
+    welcomeProductName = "Nqrb", welcomeLoading = "Starting Nqrb",
     heroTitle = "Closer, wherever you are", heroBody = "A voice experience designed to feel clear, calm, and human.",
     foundationStatus = "Secure calling", foundationStatusBody = "Identity, calls, and communication activity stay scoped to your NQRB account.",
     primaryCallTitle = "Direct call", primaryCallBody = "A focused place for a premium one-to-one voice conversation.",
@@ -283,6 +300,15 @@ private val EnglishStrings = NqrbStrings(
     microphoneBody = "NQRB needs microphone access to send your voice and to show the ongoing call on Android.",
     continueCall = "Continue call", browseDuringCall = "Browse the app during the call", returnToCall = "Return to call",
     cancel = "Cancel", connecting = "Connecting", ringing = "Waiting for answer",
+    checkingAvailability = "Checking availability",
+    tryingToReach = "Call has not reached their device yet",
+    waitingAfterReceipt = "Reached their device · waiting for answer",
+    callUnavailable = "Currently unavailable",
+    unableToReach = "Couldn’t reach them this time",
+    availabilityUnverified = "Availability not confirmed yet",
+    noAnswer = "No answer",
+    incomingCall = "Incoming call",
+    callEnded = "Call ended",
     activeCall = "Call in progress", reconnecting = "Reconnecting", endingCall = "Ending call",
     callFailed = "Call could not start", mute = "Mute", unmute = "Unmute", speaker = "Speaker",
     earpiece = "Earpiece", audioRoute = "Audio route", endCall = "End call", answerCall = "Answer", declineCall = "Decline",
@@ -331,4 +357,5 @@ private val EnglishStrings = NqrbStrings(
     clearSearch = "Clear search", showDetails = "Show details", hideDetails = "Hide details",
     notificationsTitle = "Call alerts", notificationsDisabledBody = "Nqrb notifications are off on this phone. Turn them on in phone settings to receive calls when the app is closed.",
     openNotificationSettings = "Open notification settings",
+    appVersion = "App version",
 )
