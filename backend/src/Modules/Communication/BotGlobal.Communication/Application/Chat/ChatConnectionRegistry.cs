@@ -11,32 +11,88 @@ namespace BotGlobal.Communication.Application.Chat;
 // checked through a fresh authoritative module service immediately before its hint.
 public sealed class ChatConnectionRegistry
 {
-    private sealed record Subscription(ChatActor Actor, ClaimsPrincipal Principal, ChatConnectionCredential Credential, Action Abort);
-    private readonly ConcurrentDictionary<string, Subscription> _connections = new();
-    public void Add(string id, ChatActor actor, ClaimsPrincipal principal, ChatConnectionCredential credential, Action abort) =>
-        _connections[id] = new(actor, principal, credential, abort);
-    public void Remove(string id) => _connections.TryRemove(id, out _);
+    public sealed class Registration
+    {
+        internal Registration(ChatActor actor, ClaimsPrincipal principal, ChatConnectionCredential credential, Action abort)
+        {
+            Actor = actor;
+            Principal = principal;
+            Credential = credential;
+            Abort = abort;
+        }
+
+        internal ChatActor Actor { get; }
+        internal ClaimsPrincipal Principal { get; }
+        internal ChatConnectionCredential Credential { get; }
+        internal Action Abort { get; }
+    }
+
+    private readonly ConcurrentDictionary<string, Registration> _connections = new();
+
+    public Registration Add(string id, ChatActor actor, ClaimsPrincipal principal, ChatConnectionCredential credential, Action abort)
+    {
+        var registration = new Registration(actor, principal, credential, abort);
+        _connections[id] = registration;
+        return registration;
+    }
+
+    public void Remove(string id, Registration? registration)
+    {
+        if (registration is not null)
+            TryRemove(id, registration);
+    }
+
+    public bool IsCurrent(string id, Registration? registration) =>
+        registration is not null && _connections.TryGetValue(id, out var current) && ReferenceEquals(current, registration);
+
+    public async Task<ChatActor?> ValidateSenderAsync(string id, Registration? registration,
+        IServiceProvider services, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!IsCurrent(id, registration)) return null;
+
+        try
+        {
+            var valid = await registration!.Credential.ValidateAsync(services, token);
+            token.ThrowIfCancellationRequested();
+            if (!valid)
+            {
+                Invalidate(id, registration);
+                return null;
+            }
+
+            if (!IsCurrent(id, registration)) return null;
+
+            var actor = await services.GetRequiredService<IChatActorResolver>()
+                .ResolveAsync(registration.Principal, token);
+            token.ThrowIfCancellationRequested();
+            if (actor != registration.Actor)
+            {
+                Invalidate(id, registration);
+                return null;
+            }
+
+            return IsCurrent(id, registration) ? registration.Actor : null;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            token.ThrowIfCancellationRequested();
+            Invalidate(id, registration!);
+            return null;
+        }
+    }
 
     public async Task SendAsync(ChatMessageHint hint, string subject, IServiceProvider services, IHubContext<ChatHub> hub, CancellationToken token)
     {
         foreach (var (id, subscription) in _connections.ToArray())
         {
             if (subscription.Actor.Application.ApplicationId != hint.ApplicationId || subscription.Actor.SubjectId != subject) continue;
-            var valid = false;
-            try
-            {
-                valid = await subscription.Credential.ValidateAsync(services, token) &&
-                    await services.GetRequiredService<IChatActorResolver>().ResolveAsync(subscription.Principal, token) == subscription.Actor;
-                if (valid)
-                {
-                    var adapters = services.GetRequiredService<ChatPolicyRegistry>().Resolve(subscription.Actor.Application.ApplicationKey);
-                    valid = adapters is not null && await adapters.Value.Directory.FindBySubjectAsync(subscription.Actor.Application, subject, token) is not null;
-                }
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch { valid = false; }
-            if (!valid) { Remove(id); subscription.Abort(); continue; }
-            if (_connections.TryGetValue(id, out var current) && ReferenceEquals(current, subscription))
+            if (await ValidateRecipientAsync(id, subscription, subject, services, token) &&
+                IsCurrent(id, subscription))
                 await hub.Clients.Client(id).SendAsync(ChatContract.MessageEvent, hint, token);
         }
     }
@@ -44,25 +100,98 @@ public sealed class ChatConnectionRegistry
     public async Task SendPresenceAsync(ChatPresenceChangedEvent hint, string subject, IServiceProvider services,
         Func<string, IClientProxy> client, CancellationToken token)
     {
+        await SendPresenceCoreAsync(hint, subject, services, client, null, null, token);
+    }
+
+    public Task<bool> SendPresenceAsync(ChatPresenceChangedEvent hint, string subject, IServiceProvider services,
+        Func<string, IClientProxy> client, string senderConnectionId, Registration senderRegistration,
+        CancellationToken token) =>
+        SendPresenceCoreAsync(hint, subject, services, client, senderConnectionId, senderRegistration, token);
+
+    private async Task<bool> SendPresenceCoreAsync(ChatPresenceChangedEvent hint, string subject, IServiceProvider services,
+        Func<string, IClientProxy> client, string? senderConnectionId, Registration? senderRegistration,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!IsSenderCurrent(senderConnectionId, senderRegistration)) return false;
+
         foreach (var (id, subscription) in _connections.ToArray())
         {
             if (subscription.Actor.Application.ApplicationId != hint.ApplicationId || subscription.Actor.SubjectId != subject) continue;
-            var valid = false;
-            try
-            {
-                valid = await subscription.Credential.ValidateAsync(services, token) &&
-                    await services.GetRequiredService<IChatActorResolver>().ResolveAsync(subscription.Principal, token) == subscription.Actor;
-                if (valid)
-                {
-                    var adapters = services.GetRequiredService<ChatPolicyRegistry>().Resolve(subscription.Actor.Application.ApplicationKey);
-                    valid = adapters is not null && await adapters.Value.Directory.FindBySubjectAsync(subscription.Actor.Application, subject, token) is not null;
-                }
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch { valid = false; }
-            if (!valid) { Remove(id); subscription.Abort(); continue; }
-            if (_connections.TryGetValue(id, out var current) && ReferenceEquals(current, subscription))
-                await client(id).SendAsync(ChatContract.PresenceEvent, hint, token);
+            if (!IsSenderCurrent(senderConnectionId, senderRegistration)) return false;
+            if (!await ValidateRecipientAsync(id, subscription, subject, services, token)) continue;
+            token.ThrowIfCancellationRequested();
+            if (!IsCurrent(id, subscription)) continue;
+            if (!IsSenderCurrent(senderConnectionId, senderRegistration)) return false;
+            await client(id).SendAsync(ChatContract.PresenceEvent, hint, token);
         }
+
+        token.ThrowIfCancellationRequested();
+        return IsSenderCurrent(senderConnectionId, senderRegistration);
+    }
+
+    private async Task<bool> ValidateRecipientAsync(string id, Registration registration, string subject,
+        IServiceProvider services, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!IsCurrent(id, registration)) return false;
+
+        try
+        {
+            var valid = await registration.Credential.ValidateAsync(services, token);
+            token.ThrowIfCancellationRequested();
+            if (!valid)
+            {
+                Invalidate(id, registration);
+                return false;
+            }
+
+            if (!IsCurrent(id, registration)) return false;
+            valid = await services.GetRequiredService<IChatActorResolver>()
+                .ResolveAsync(registration.Principal, token) == registration.Actor;
+            token.ThrowIfCancellationRequested();
+            if (!valid)
+            {
+                Invalidate(id, registration);
+                return false;
+            }
+
+            if (!IsCurrent(id, registration)) return false;
+            var adapters = services.GetRequiredService<ChatPolicyRegistry>()
+                .Resolve(registration.Actor.Application.ApplicationKey);
+            valid = adapters is not null && await adapters.Value.Directory
+                .FindBySubjectAsync(registration.Actor.Application, subject, token) is not null;
+            token.ThrowIfCancellationRequested();
+            if (!valid)
+            {
+                Invalidate(id, registration);
+                return false;
+            }
+
+            return IsCurrent(id, registration);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            token.ThrowIfCancellationRequested();
+            Invalidate(id, registration);
+            return false;
+        }
+    }
+
+    private bool IsSenderCurrent(string? id, Registration? registration) =>
+        registration is null || id is not null && IsCurrent(id, registration);
+
+    private bool TryRemove(string id, Registration registration) =>
+        ((ICollection<KeyValuePair<string, Registration>>)_connections)
+            .Remove(new KeyValuePair<string, Registration>(id, registration));
+
+    private void Invalidate(string id, Registration registration)
+    {
+        if (!TryRemove(id, registration)) return;
+        registration.Abort();
     }
 }
