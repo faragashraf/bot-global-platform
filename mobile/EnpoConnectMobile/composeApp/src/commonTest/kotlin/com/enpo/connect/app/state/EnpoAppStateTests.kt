@@ -265,6 +265,7 @@ class EnpoAppStateTests {
         listOf(
             EnpoDestination.Notifications,
             EnpoDestination.Settings,
+            EnpoDestination.Support,
         ).forEach { destination ->
             state.openPairedDestination(destination)
             assertEquals(destination, state.navigation.current)

@@ -27,6 +27,11 @@
         android:usesCleartextTraffic="${usesCleartextTraffic}"
         android:theme="@style/Theme.EnpoConnect">
         <activity
+            android:name=".EnpoQrCaptureActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.EnpoConnect.Scanner" />
+        <activity
             android:name=".MainActivity"
             android:exported="true">
             <intent-filter>

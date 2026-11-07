@@ -1,8 +1,6 @@
 package com.botglobal.nqrb.app.ui
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -26,19 +24,13 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-
-private const val WelcomeRevealDurationMillis = 220
 
 @Composable
 internal fun NqrbWelcomeUi(
@@ -50,23 +42,10 @@ internal fun NqrbWelcomeUi(
     content: @Composable ColumnScope.() -> Unit = {},
 ) {
     val colors = LocalNqrbColors.current
-    val reveal = remember { Animatable(0f) }
-
-    LaunchedEffect(Unit) {
-        reveal.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(
-                durationMillis = WelcomeRevealDurationMillis,
-                easing = FastOutSlowInEasing,
-            ),
-        )
-    }
-
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .navigationBarsPadding(),
+            .background(colors.background),
     ) {
         val adaptiveSpace = (maxHeight * .08f).coerceIn(NqrbSpacing.Md, 56.dp)
         Column(
@@ -102,14 +81,11 @@ internal fun NqrbWelcomeUi(
             Column(
                 modifier = Modifier
                     .widthIn(max = 520.dp)
-                    .fillMaxWidth()
-                    .graphicsLayer { alpha = .72f + (.28f * reveal.value) }
-                    .scale(.97f + (.03f * reveal.value)),
+                    .fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 BrandMark(
                     modifier = Modifier.size(112.dp),
-                    tint = colors.accent,
                 )
                 Spacer(Modifier.height(NqrbSpacing.Md))
                 BrandNameLockup(strings)

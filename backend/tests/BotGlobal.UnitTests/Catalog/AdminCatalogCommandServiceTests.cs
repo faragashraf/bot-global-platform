@@ -1,8 +1,10 @@
+using BotGlobal.Catalog.Application;
 using BotGlobal.Catalog.Application.Admin;
 using BotGlobal.Catalog.Contracts.Admin;
 using BotGlobal.Catalog.Domain;
 using BotGlobal.Catalog.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace BotGlobal.UnitTests.Catalog;
 
@@ -14,7 +16,7 @@ public sealed class AdminCatalogCommandServiceTests
         await using var context = CreateContext();
         var request = CreateRequest("new-product", links: [ValidLink()]);
 
-        var result = await new AdminCatalogCommandService(context).CreateAsync(request);
+        var result = await CreateService(context).CreateAsync(request);
 
         Assert.Null(result.Failure);
         Assert.NotNull(result.Product);
@@ -40,7 +42,7 @@ public sealed class AdminCatalogCommandServiceTests
         context.Add(CreateDomainProduct("duplicate", ProductCategory.App));
         await context.SaveChangesAsync();
 
-        var result = await new AdminCatalogCommandService(context)
+        var result = await CreateService(context)
             .CreateAsync(CreateRequest("duplicate"));
 
         Assert.Equal(AdminCatalogCommandFailureKind.Conflict, result.Failure?.Kind);
@@ -54,7 +56,7 @@ public sealed class AdminCatalogCommandServiceTests
     {
         await using var context = CreateContext();
 
-        var result = await new AdminCatalogCommandService(context)
+        var result = await CreateService(context)
             .CreateAsync(CreateRequest(slug, featured));
 
         Assert.Equal(AdminCatalogCommandFailureKind.Validation, result.Failure?.Kind);
@@ -65,12 +67,12 @@ public sealed class AdminCatalogCommandServiceTests
     public async Task Create_rejects_malformed_and_duplicate_links()
     {
         await using var malformedContext = CreateContext();
-        var malformed = await new AdminCatalogCommandService(malformedContext).CreateAsync(
+        var malformed = await CreateService(malformedContext).CreateAsync(
             CreateRequest("malformed-link", links: [ValidLink() with { Url = "not-a-url" }]));
 
         await using var duplicateContext = CreateContext();
         var duplicateLink = ValidLink();
-        var duplicate = await new AdminCatalogCommandService(duplicateContext).CreateAsync(
+        var duplicate = await CreateService(duplicateContext).CreateAsync(
             CreateRequest("duplicate-links", links: [duplicateLink, duplicateLink]));
 
         Assert.Equal(AdminCatalogCommandFailureKind.Validation, malformed.Failure?.Kind);
@@ -98,7 +100,7 @@ public sealed class AdminCatalogCommandServiceTests
         var originalPublishedAt = product.PublishedAtUtc;
         context.ChangeTracker.Clear();
 
-        var result = await new AdminCatalogCommandService(context).UpdateAsync(
+        var result = await CreateService(context).UpdateAsync(
             product.Id,
             UpdateRequest("updated-product", ProductCategory.Game, [ValidLink()]));
 
@@ -122,7 +124,7 @@ public sealed class AdminCatalogCommandServiceTests
     {
         await using var context = CreateContext();
 
-        var result = await new AdminCatalogCommandService(context)
+        var result = await CreateService(context)
             .UpdateAsync(Guid.NewGuid(), UpdateRequest("missing", ProductCategory.App));
 
         Assert.Equal(AdminCatalogCommandFailureKind.NotFound, result.Failure?.Kind);
@@ -145,7 +147,7 @@ public sealed class AdminCatalogCommandServiceTests
         await context.SaveChangesAsync();
         var status = product.PublicationStatus;
 
-        var result = await new AdminCatalogCommandService(context).UpdateAsync(
+        var result = await CreateService(context).UpdateAsync(
             product.Id,
             UpdateRequest("changed", ProductCategory.Game));
 
@@ -154,13 +156,207 @@ public sealed class AdminCatalogCommandServiceTests
         Assert.Equal(status, product.PublicationStatus);
     }
 
-    private static CatalogDbContext CreateContext()
+    [Fact]
+    public async Task Publish_transitions_draft_with_fixed_timestamp_and_one_save()
+    {
+        var counter = new SaveChangesCounter();
+        await using var context = CreateContext(counter);
+        var product = CreateDomainProduct("publish-draft", ProductCategory.App);
+        context.Add(product);
+        await context.SaveChangesAsync();
+        counter.Reset();
+        var publishedAt = new DateTimeOffset(2026, 8, 12, 9, 30, 0, TimeSpan.Zero);
+
+        var result = await CreateService(context, publishedAt).PublishAsync(product.Id);
+
+        Assert.Null(result.Failure);
+        Assert.Equal(PublicationStatus.Published, product.PublicationStatus);
+        Assert.Equal(publishedAt, product.PublishedAtUtc);
+        Assert.Equal("Published", result.Product?.PublicationStatus);
+        Assert.Equal(publishedAt, result.Product?.PublishedAtUtc);
+        Assert.Equal(1, counter.SaveCount);
+    }
+
+    [Fact]
+    public async Task Publish_returns_not_found_without_persisting()
+    {
+        var counter = new SaveChangesCounter();
+        await using var context = CreateContext(counter);
+
+        var result = await CreateService(context).PublishAsync(Guid.NewGuid());
+
+        Assert.Equal(AdminCatalogCommandFailureKind.NotFound, result.Failure?.Kind);
+        Assert.Equal(0, counter.SaveCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Publish_rejects_published_and_archived_products(bool archive)
+    {
+        var counter = new SaveChangesCounter();
+        await using var context = CreateContext(counter);
+        var product = CreateDomainProduct("publish-conflict", ProductCategory.App);
+        product.Publish(DateTimeOffset.UtcNow);
+        if (archive)
+        {
+            product.Archive();
+        }
+
+        context.Add(product);
+        await context.SaveChangesAsync();
+        counter.Reset();
+
+        var result = await CreateService(context).PublishAsync(product.Id);
+
+        Assert.Equal(AdminCatalogCommandFailureKind.Conflict, result.Failure?.Kind);
+        Assert.Equal(0, counter.SaveCount);
+    }
+
+    [Fact]
+    public async Task Publish_maps_domain_validation_without_exposing_domain_detail()
+    {
+        var counter = new SaveChangesCounter();
+        await using var context = CreateContext(counter);
+        var product = Product.Create(Guid.NewGuid(), "invalid-publish", ProductCategory.App);
+        product.SetLocalization("en", "English", "English short", "English description");
+        context.Add(product);
+        await context.SaveChangesAsync();
+        counter.Reset();
+
+        var result = await CreateService(context).PublishAsync(product.Id);
+
+        Assert.Equal(AdminCatalogCommandFailureKind.Validation, result.Failure?.Kind);
+        Assert.DoesNotContain("English and Arabic", result.Failure!.Detail);
+        Assert.Equal(PublicationStatus.Draft, product.PublicationStatus);
+        Assert.Equal(0, counter.SaveCount);
+    }
+
+    [Fact]
+    public async Task Publish_maps_incomplete_display_status_to_validation_and_keeps_draft()
+    {
+        var counter = new SaveChangesCounter();
+        await using var context = CreateContext(counter);
+        var request = CreateRequest("incomplete-display-status");
+        request = request with
+        {
+            Localizations = request.Localizations with
+            {
+                En = request.Localizations.En with { DisplayStatus = "Available" },
+                Ar = request.Localizations.Ar with { DisplayStatus = null }
+            }
+        };
+        var commands = CreateService(context);
+        var created = await commands.CreateAsync(request);
+        counter.Reset();
+
+        var result = await commands.PublishAsync(created.Product!.Id);
+
+        Assert.Equal(AdminCatalogCommandFailureKind.Validation, result.Failure?.Kind);
+        Assert.Equal(0, counter.SaveCount);
+        var product = await context.Products.SingleAsync();
+        Assert.Equal(PublicationStatus.Draft, product.PublicationStatus);
+        Assert.Null(product.PublishedAtUtc);
+    }
+
+    [Fact]
+    public async Task Archive_transitions_published_and_persists_once()
+    {
+        var counter = new SaveChangesCounter();
+        await using var context = CreateContext(counter);
+        var product = CreateDomainProduct("archive-published", ProductCategory.Game);
+        product.Publish(DateTimeOffset.UtcNow, isFeatured: true);
+        context.Add(product);
+        await context.SaveChangesAsync();
+        counter.Reset();
+
+        var result = await CreateService(context).ArchiveAsync(product.Id);
+
+        Assert.Null(result.Failure);
+        Assert.Equal(PublicationStatus.Archived, product.PublicationStatus);
+        Assert.False(product.IsFeatured);
+        Assert.Equal("Archived", result.Product?.PublicationStatus);
+        Assert.Equal(1, counter.SaveCount);
+    }
+
+    [Fact]
+    public async Task Archive_returns_not_found_without_persisting()
+    {
+        var counter = new SaveChangesCounter();
+        await using var context = CreateContext(counter);
+
+        var result = await CreateService(context).ArchiveAsync(Guid.NewGuid());
+
+        Assert.Equal(AdminCatalogCommandFailureKind.NotFound, result.Failure?.Kind);
+        Assert.Equal(0, counter.SaveCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Archive_rejects_draft_and_archived_products(bool archived)
+    {
+        var counter = new SaveChangesCounter();
+        await using var context = CreateContext(counter);
+        var product = CreateDomainProduct("archive-conflict", ProductCategory.Program);
+        if (archived)
+        {
+            product.Publish(DateTimeOffset.UtcNow);
+            product.Archive();
+        }
+
+        context.Add(product);
+        await context.SaveChangesAsync();
+        counter.Reset();
+
+        var result = await CreateService(context).ArchiveAsync(product.Id);
+
+        Assert.Equal(AdminCatalogCommandFailureKind.Conflict, result.Failure?.Kind);
+        Assert.Equal(0, counter.SaveCount);
+    }
+
+    [Fact]
+    public async Task Lifecycle_commands_update_public_visibility_and_keep_archived_in_admin()
+    {
+        await using var context = CreateContext();
+        var product = CreateDomainProduct("visibility-product", ProductCategory.App);
+        context.Add(product);
+        await context.SaveChangesAsync();
+        var commands = CreateService(context);
+        var publicQueries = new PublicCatalogQueries(context, new EmptyMediaUrlResolver());
+
+        await commands.PublishAsync(product.Id);
+        Assert.Contains(
+            await publicQueries.GetProductsAsync(ProductCategory.App, null),
+            item => item.Id == product.Id);
+
+        await commands.ArchiveAsync(product.Id);
+        Assert.DoesNotContain(
+            await publicQueries.GetProductsAsync(ProductCategory.App, null),
+            item => item.Id == product.Id);
+        var admin = await new AdminCatalogQueryService(context)
+            .GetProductsAsync(null, null, null, null);
+        Assert.Contains(
+            admin.Items,
+            item => item.Id == product.Id && item.PublicationStatus == "Archived");
+    }
+
+    private static CatalogDbContext CreateContext(SaveChangesCounter? counter = null)
     {
         var options = new DbContextOptionsBuilder<CatalogDbContext>()
-            .UseInMemoryDatabase($"catalog-admin-commands-{Guid.NewGuid()}")
-            .Options;
-        return new CatalogDbContext(options);
+            .UseInMemoryDatabase($"catalog-admin-commands-{Guid.NewGuid()}");
+        if (counter is not null)
+        {
+            options.AddInterceptors(counter);
+        }
+
+        return new CatalogDbContext(options.Options);
     }
+
+    private static AdminCatalogCommandService CreateService(
+        CatalogDbContext context,
+        DateTimeOffset? now = null) =>
+        new(context, new FixedTimeProvider(now ?? DateTimeOffset.UtcNow));
 
     private static CreateCatalogProductRequest CreateRequest(
         string slug,
@@ -214,5 +410,39 @@ public sealed class AdminCatalogCommandServiceTests
         product.SetLocalization("en", "English", "English short", "English description");
         product.SetLocalization("ar", "العربية", "وصف مختصر", "الوصف العربي");
         return product;
+    }
+
+    private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    private sealed class EmptyMediaUrlResolver : IMediaUrlResolver
+    {
+        public string? ResolvePublicUrl(string storageProvider, string storageKey) => null;
+    }
+
+    private sealed class SaveChangesCounter : SaveChangesInterceptor
+    {
+        public int SaveCount { get; private set; }
+
+        public void Reset() => SaveCount = 0;
+
+        public override InterceptionResult<int> SavingChanges(
+            DbContextEventData eventData,
+            InterceptionResult<int> result)
+        {
+            SaveCount++;
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            SaveCount++;
+            return ValueTask.FromResult(result);
+        }
     }
 }

@@ -1,13 +1,20 @@
 package com.botglobal.nqrb.app.ui
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +33,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -63,14 +74,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -145,6 +153,9 @@ import kotlinx.coroutines.flow.collect
 import org.jetbrains.compose.resources.painterResource
 import kotlin.math.roundToInt
 
+/** Android supplies measured presentation; null preserves existing native iOS behavior. */
+val LocalNqrbIncomingPresentation = androidx.compose.runtime.staticCompositionLocalOf<((com.botglobal.mobile.platform.calling.CallId, Boolean) -> Unit)?> { null }
+
 internal enum class NqrbDeletionConfirmation { Closed, Explanation, Final }
 
 internal data class NqrbPublicLink(val label: String, val url: String)
@@ -155,18 +166,26 @@ internal fun nqrbPublicLinks(strings: NqrbStrings): List<NqrbPublicLink> = listO
     NqrbPublicLink(strings.support, NqrbPublicSite.SupportUrl),
 )
 
+/** The current native ringtone consumer supplies preview; absent hosts cannot persist UI choices. */
+internal fun supportedRingtoneSelector(
+    onPreview: ((NqrbRingtone) -> Unit)?,
+    onSelect: (NqrbRingtone) -> Unit,
+): ((NqrbRingtone) -> Unit)? = if (onPreview == null) null else onSelect
+
 @Composable
 fun NqrbApp(
     appState: NqrbAppState = remember { NqrbAppState() },
     onResolvedAppearanceChanged: (ResolvedAppearance) -> Unit = {},
     onShareInvite: (String) -> Boolean = { false },
-    onPreviewRingtone: (NqrbRingtone) -> Unit = {},
-    onChoosePhoneRingtone: () -> Unit = {},
+    onPreviewRingtone: ((NqrbRingtone) -> Unit)? = null,
+    onChoosePhoneRingtone: (() -> Unit)? = null,
     onNotificationPermissionNeeded: () -> Unit = {},
-    notificationsEnabled: Boolean = true,
+    notificationsEnabled: Boolean? = true,
     onOpenNotificationSettings: () -> Unit = {},
     onOpenStoreDestination: (String) -> Unit = {},
     callTime: (String, String) -> NqrbCallTime = ::basicCallTime,
+    lockedIncomingCallId: com.botglobal.mobile.platform.calling.CallId? = null,
+    onLeaveLockedCall: () -> Unit = {},
 ) {
     val locale by appState.locale.state.collectAsState()
     val appearance by appState.appearance.state.collectAsState()
@@ -216,6 +235,20 @@ fun NqrbApp(
 
     NqrbTheme(appearance.resolved) {
         CompositionLocalProvider(LocalLayoutDirection provides layoutDirection) {
+            if (lockedIncomingCallId != null) {
+                // A validated lockscreen capability grants only this call and its permission UI.
+                // The ordinary shell (including app bars, chats, profile and links) is not composed.
+                NqrbSystemBackHandler(enabled = true, onBack = onLeaveLockedCall)
+                Surface(Modifier.fillMaxSize(), color = LocalNqrbColors.current.background) {
+                    Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                if (call.callId == lockedIncomingCallId && call.state in VisibleCallStates) {
+                    if (microphoneExplanation && appState.microphoneExplanationTargets(lockedIncomingCallId)) MicrophoneExplanationScreen(strings, appState)
+                    else InCallScreen(strings, call, contactBook, appState, onLeaveLockedCall)
+                } else RestoringSessionScreen(strings)
+                    }
+                }
+                return@CompositionLocalProvider
+            }
             NqrbSystemBackHandler(
                 enabled = (call.state in VisibleCallStates && !isCallMinimized && canMinimizeCall(call.state)) ||
                     backStack.size > 1 || directChatEntryState is NqrbDirectChatEntryState.Opening,
@@ -293,19 +326,24 @@ private fun NqrbShell(
     microphoneExplanation: Boolean,
     microphoneBlocked: Boolean,
     onShareInvite: (String) -> Boolean,
-    onPreviewRingtone: (NqrbRingtone) -> Unit,
-    onChoosePhoneRingtone: () -> Unit,
-    notificationsEnabled: Boolean,
+    onPreviewRingtone: ((NqrbRingtone) -> Unit)?,
+    onChoosePhoneRingtone: (() -> Unit)?,
+    notificationsEnabled: Boolean?,
     onOpenNotificationSettings: () -> Unit,
     onOpenStoreDestination: (String) -> Unit,
     callTime: (String, String) -> NqrbCallTime,
 ) {
     val colors = LocalNqrbColors.current
-    Scaffold(
-        containerColor = Color.Transparent,
+    val onSelectRingtone = supportedRingtoneSelector(onPreviewRingtone, appState.ringtone::select)
+    NqrbScreenScaffold(
+        rail = {
+            if (destination in NQRB_TOP_LEVEL_DESTINATIONS && (call.state !in VisibleCallStates || isCallMinimized) && !microphoneExplanation) {
+                NqrbPrimaryNavigation(nqrbNavigationItems(strings, notifications, missedCallBadgeCount), destination, true, appState::selectTopLevel)
+            }
+        },
         topBar = {
             if (!microphoneExplanation && (isCallMinimized || chatVoicePlayback != null)) {
-                Column(Modifier.statusBarsPadding()) {
+                Column(Modifier.windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))) {
                     if (isCallMinimized) {
                         CompactCallBar(strings, call, contactBook, onRestoreCall) {
                             appState.setCallMuted(!call.media.muted)
@@ -341,11 +379,7 @@ private fun NqrbShell(
         Box(
             Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(colors.backgroundGlow, colors.background, colors.background),
-                    ),
-                )
+                .background(colors.background)
                 .padding(contentPadding)
                 .consumeWindowInsets(contentPadding),
         ) {
@@ -374,6 +408,7 @@ private fun NqrbShell(
                         contactBook,
                         chat,
                         microphoneBlocked,
+                        callTime,
                     )
                     NqrbDestination.Settings -> SettingsScreen(
                         strings = strings,
@@ -381,6 +416,7 @@ private fun NqrbShell(
                         appState = appState,
                         layoutDirection = layoutDirection,
                         activity = callActivity,
+                        onSelectRingtone = onSelectRingtone,
                         onPreviewRingtone = onPreviewRingtone,
                         onChoosePhoneRingtone = onChoosePhoneRingtone,
                         notificationsEnabled = notificationsEnabled,
@@ -390,7 +426,7 @@ private fun NqrbShell(
                     NqrbDestination.History -> CallHistoryScreen(strings, languageTag, appState, callActivity, contactBook, callingDirectory, callTime)
                     NqrbDestination.Notifications -> NotificationsScreen(strings, languageTag, appState, notifications)
                     NqrbDestination.People -> PeopleScreen(strings, languageTag, contactBook, callingDirectory, chat, appState, onShareInvite, callTime)
-                    NqrbDestination.Profile -> ProfileScreen(strings, appState, contactBook)
+                    NqrbDestination.Profile -> ProfileScreen(strings, appState, contactBook, onSelectRingtone != null)
                     NqrbDestination.Chats -> NqrbChatListScreen(languageTag, chat, appState, callTime)
                     NqrbDestination.ChatThread -> NqrbChatThreadScreen(languageTag, chat, chatRecordingState, chatVoiceDraft, appState, callTime)
                 } }
@@ -458,12 +494,12 @@ private fun CompactChatVoiceBar(
                 IconButton(
                     onClick = onToggle,
                     enabled = active.phase in setOf(ChatPlaybackPhase.Playing, ChatPlaybackPhase.Paused),
-                    modifier = Modifier.size(44.dp).semantics { contentDescription = if (playing) strings.pause else strings.play },
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = if (playing) strings.pause else strings.play },
                 ) {
                     NqrbIcon(if (playing) NqrbGlyph.Pause else NqrbGlyph.Play, null,
                         if (active.phase == ChatPlaybackPhase.Preparing) colors.disabledContent else colors.accent, Modifier.size(23.dp))
                 }
-                IconButton(onClick = onStop, modifier = Modifier.size(44.dp).semantics { contentDescription = strings.playbackStop }) {
+                IconButton(onClick = onStop, modifier = Modifier.size(48.dp).semantics { contentDescription = strings.playbackStop }) {
                     NqrbIcon(NqrbGlyph.Close, null, colors.textSecondary, Modifier.size(22.dp))
                 }
             }
@@ -490,7 +526,7 @@ private fun RequiredUpdateScreen(
     onOpenStoreDestination: (String) -> Unit,
 ) {
     val colors = LocalNqrbColors.current
-    BrandedFlowFrame(strings, {}) {
+    BrandedFlowFrame(strings, null) {
         FlowHero(
             NqrbGlyph.Notifications,
             strings.updateRequiredTitle,
@@ -580,7 +616,7 @@ private fun SignInScreen(
 @Composable
 private fun BrandedFlowFrame(
     strings: NqrbStrings,
-    onSettings: () -> Unit,
+    onSettings: (() -> Unit)?,
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
     Column(
@@ -603,9 +639,7 @@ private fun FlowHero(glyph: NqrbGlyph, title: String, body: String) {
     Surface(
         Modifier.fillMaxWidth(),
         color = colors.surface,
-        shape = RoundedCornerShape(30.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, colors.border),
-        shadowElevation = 8.dp,
+        shape = RoundedCornerShape(14.dp),
     ) {
         Column(Modifier.padding(NqrbSpacing.Xl), verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
             Box(
@@ -755,37 +789,43 @@ private fun PeopleScreen(
         delay(350)
         appState.searchNqrbUsers(query)
     }
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(NqrbSpacing.Lg),
-        verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md),
-    ) {
-        ProductHeader(strings, appState::openSettings)
-        TextButton(onClick = { scope.launch { inviteRequester.bringIntoView() } }) {
-            NqrbIcon(NqrbGlyph.Link, strings.shareInvite, colors.accent, Modifier.size(20.dp))
-            Spacer(Modifier.width(NqrbSpacing.Sm))
-            Text(strings.shareInvite)
-        }
-        Text(strings.searchNqrbUsers, style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
-        OutlinedTextField(
-            modifier = Modifier.fillMaxWidth(),
-            value = query,
-            onValueChange = { query = it },
-            singleLine = true,
-            label = { Text(strings.searchPlaceholder) },
-            leadingIcon = { NqrbIcon(NqrbGlyph.Search, strings.searchNqrbUsers, colors.textSecondary, Modifier.size(20.dp)) },
-            trailingIcon = if (query.isNotBlank()) ({
-                IconButton(onClick = { query = "" }) {
-                    NqrbIcon(NqrbGlyph.Close, strings.clearSearch, colors.textSecondary, Modifier.size(18.dp))
+    val peopleList = rememberLazyListState()
+    LazyColumn(Modifier.fillMaxSize(), state = peopleList, contentPadding = PaddingValues(NqrbSpacing.Lg),
+        verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
+        item("people-heading") {
+            Column(verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
+                ProductHeader(strings, appState::openSettings)
+                TextButton(onClick = { scope.launch { peopleList.animateScrollToItem((peopleList.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)) } }) {
+                    NqrbIcon(NqrbGlyph.Link, strings.shareInvite, colors.accent, Modifier.size(20.dp))
+                    Spacer(Modifier.width(NqrbSpacing.Sm))
+                    Text(strings.shareInvite)
                 }
-            }) else null,
-        )
-        when (contactBook.searchState) {
-            NqrbContactSearchState.Idle -> Unit
-            NqrbContactSearchState.TooShort -> if (query.isNotBlank()) InfoNote(strings.contactSearchTooShort)
-            NqrbContactSearchState.Loading -> NqrbListSkeleton(strings.callingDirectoryLoading, rows = 2)
-            NqrbContactSearchState.Empty -> InfoNote(strings.contactSearchEmpty)
-            NqrbContactSearchState.Error -> InfoNote(strings.contactSearchError)
-            NqrbContactSearchState.Ready -> contactBook.searchResults.forEach { contact ->
+                Text(strings.searchNqrbUsers, style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
+                OutlinedTextField(
+                    modifier = Modifier.fillMaxWidth(),
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    label = { Text(strings.searchPlaceholder) },
+                    leadingIcon = { NqrbIcon(NqrbGlyph.Search, strings.searchNqrbUsers, colors.textSecondary, Modifier.size(20.dp)) },
+                    trailingIcon = if (query.isNotBlank()) ({
+                        IconButton(onClick = { query = "" }) {
+                            NqrbIcon(NqrbGlyph.Close, strings.clearSearch, colors.textSecondary, Modifier.size(18.dp))
+                        }
+                    }) else null,
+                )
+                when (contactBook.searchState) {
+                    NqrbContactSearchState.Idle -> Unit
+                    NqrbContactSearchState.TooShort -> if (query.isNotBlank()) InfoNote(strings.contactSearchTooShort)
+                    NqrbContactSearchState.Loading -> NqrbListSkeleton(strings.callingDirectoryLoading, rows = 2)
+                    NqrbContactSearchState.Empty -> InfoNote(strings.contactSearchEmpty)
+                    NqrbContactSearchState.Error -> InfoNote(strings.contactSearchError)
+                    NqrbContactSearchState.Ready -> Unit
+                }
+            }
+        }
+        if (contactBook.searchState == NqrbContactSearchState.Ready) {
+            items(contactBook.searchResults, key = { "search-${it.membershipId}" }) { contact ->
                 val alreadySaved = contactBook.contacts.any { it.membershipId == contact.membershipId }
                 val isBlocked = contactBook.blockedAccounts.any { it.membershipId == contact.membershipId }
                 NqrbServerContactCard(
@@ -797,32 +837,39 @@ private fun PeopleScreen(
                 )
             }
         }
-        if (contactBook.searchHasMore) {
-            Button(
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-                enabled = !contactBook.searchLoadingMore,
-                onClick = appState::loadMoreNqrbSearchResults,
-            ) {
-                Text(if (contactBook.searchLoadingMore) strings.callingDirectoryLoading else strings.loadMoreSearchResults)
+        item("search-footer") {
+            Column(verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
+                if (contactBook.searchHasMore) {
+                    Button(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        enabled = !contactBook.searchLoadingMore,
+                        onClick = appState::loadMoreNqrbSearchResults,
+                    ) {
+                        Text(if (contactBook.searchLoadingMore) strings.callingDirectoryLoading else strings.loadMoreSearchResults)
+                    }
+                }
+                Text(strings.savedContactsTitle, style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
+                Text(strings.savedContactsBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+                InfoNote(strings.swipeToCallHint)
+                if (contactBook.contactsRefreshFailed) {
+                    InfoNote(strings.savedContactsError)
+                    DirectoryRefreshAction(strings.retry, appState::refreshContactBook)
+                }
+                when (contactBook.contactsState) {
+                    NqrbContactBookLoadState.Idle,
+                    NqrbContactBookLoadState.Loading,
+                    -> NqrbListSkeleton(strings.savedContactsLoading)
+                    NqrbContactBookLoadState.Empty -> InfoNote(strings.savedContactsEmpty)
+                    NqrbContactBookLoadState.Error -> {
+                        InfoNote(strings.savedContactsError)
+                        DirectoryRefreshAction(strings.retry, appState::refreshContactBook)
+                    }
+                    NqrbContactBookLoadState.Ready -> Unit
+                }
             }
         }
-        Text(strings.savedContactsTitle, style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
-        Text(strings.savedContactsBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
-        InfoNote(strings.swipeToCallHint)
-        if (contactBook.contactsRefreshFailed) {
-            InfoNote(strings.savedContactsError)
-            DirectoryRefreshAction(strings.retry, appState::refreshContactBook)
-        }
-        when (contactBook.contactsState) {
-            NqrbContactBookLoadState.Idle,
-            NqrbContactBookLoadState.Loading,
-            -> NqrbListSkeleton(strings.savedContactsLoading)
-            NqrbContactBookLoadState.Empty -> InfoNote(strings.savedContactsEmpty)
-            NqrbContactBookLoadState.Error -> {
-                InfoNote(strings.savedContactsError)
-                DirectoryRefreshAction(strings.retry, appState::refreshContactBook)
-            }
-            NqrbContactBookLoadState.Ready -> contactBook.contacts.forEach { contact ->
+        if (contactBook.contactsState == NqrbContactBookLoadState.Ready) {
+            items(contactBook.contacts, key = { "saved-${it.membershipId}" }) { contact ->
                 val participant = directory.participants.firstOrNull { it.membershipId == contact.membershipId }
                 val isBlocked = contactBook.blockedAccounts.any { it.membershipId == contact.membershipId }
                 NqrbServerContactCard(
@@ -864,24 +911,30 @@ private fun PeopleScreen(
                 )
             }
         }
-        if (contactBook.contactsHasMore) {
-            Button(
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-                enabled = !contactBook.contactsLoadingMore,
-                onClick = appState::loadMoreNqrbContacts,
-            ) {
-                Text(if (contactBook.contactsLoadingMore) strings.savedContactsLoading else strings.loadMoreContacts)
+        item("contacts-footer") {
+            Column(verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
+                if (contactBook.contactsHasMore) {
+                    Button(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        enabled = !contactBook.contactsLoadingMore,
+                        onClick = appState::loadMoreNqrbContacts,
+                    ) {
+                        Text(if (contactBook.contactsLoadingMore) strings.savedContactsLoading else strings.loadMoreContacts)
+                    }
+                }
+                if (contactBook.contactsState == NqrbContactBookLoadState.Ready &&
+                    directory.status != CallingDirectoryStatus.Error
+                ) {
+                    DirectoryRefreshAction(strings.refreshCallingDirectory, appState::refreshCallingDirectory)
+                }
+                if (contactBook.blockedAccounts.isNotEmpty()) {
+                    Text(strings.blockedTitle, style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
+                    Text(strings.blockedBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+                }
             }
         }
-        if (contactBook.contactsState == NqrbContactBookLoadState.Ready &&
-            directory.status != CallingDirectoryStatus.Error
-        ) {
-            DirectoryRefreshAction(strings.refreshCallingDirectory, appState::refreshCallingDirectory)
-        }
         if (contactBook.blockedAccounts.isNotEmpty()) {
-            Text(strings.blockedTitle, style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
-            Text(strings.blockedBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
-            contactBook.blockedAccounts.forEach { blocked ->
+            items(contactBook.blockedAccounts, key = { "blocked-${it.membershipId}" }) { blocked ->
                 NqrbServerContactCard(
                     displayName = blocked.displayName,
                     statusLabel = strings.blockedLabel,
@@ -891,13 +944,17 @@ private fun PeopleScreen(
                 )
             }
         }
-        if (contactBook.blockState == NqrbBlockState.Error) {
-            InfoNote(if (contactBook.blockErrorIsLoad) strings.blockedLoadError else strings.blockError)
-            DirectoryRefreshAction(strings.retry, appState::refreshBlockedAccounts)
-        }
-        NqrbInviteSection(strings, contactBook, appState, onShareInvite,
-            modifier = Modifier.bringIntoViewRequester(inviteRequester)) { utc ->
-            callTime(utc, languageTag).fullLabel
+        item("invite") {
+            Column(verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
+                if (contactBook.blockState == NqrbBlockState.Error) {
+                    InfoNote(if (contactBook.blockErrorIsLoad) strings.blockedLoadError else strings.blockError)
+                    DirectoryRefreshAction(strings.retry, appState::refreshBlockedAccounts)
+                }
+                NqrbInviteSection(strings, contactBook, appState, onShareInvite,
+                    modifier = Modifier.bringIntoViewRequester(inviteRequester)) { utc ->
+                    callTime(utc, languageTag).fullLabel
+                }
+            }
         }
     }
     editingContact?.let { contact ->
@@ -1001,7 +1058,7 @@ private fun NqrbInviteSection(
             }
             Text(strings.inviteContactsBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
             Button(
-                modifier = Modifier.fillMaxWidth().height(54.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
                 enabled = contactBook.inviteCreateState != NqrbContactInviteCreateState.Creating,
                 onClick = {
                     shareUnavailable = false
@@ -1128,7 +1185,7 @@ private fun NqrbInviteSection(
                     label = { Text(strings.inviteCodePlaceholder) },
                 )
                 Button(
-                    modifier = Modifier.fillMaxWidth().height(54.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
                     enabled = contactBook.inviteCodeInput.isNotBlank() &&
                         contactBook.inviteAcceptState !in setOf(
                             NqrbContactInviteAcceptState.Previewing,
@@ -1212,11 +1269,11 @@ private fun InviteAcceptStatus(
             val name = contactBook.invitePreview?.issuerDisplayName.orEmpty()
             InfoNote(strings.invitePreviewBody.replace("%s", name))
             Button(
-                modifier = Modifier.fillMaxWidth().height(54.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
                 onClick = appState::acceptNqrbInvite,
             ) { Text(strings.acceptInvite) }
             TextButton(
-                modifier = Modifier.fillMaxWidth().height(48.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 onClick = appState::cancelNqrbInviteConfirmation,
             ) { Text(strings.cancel) }
         }
@@ -1429,7 +1486,7 @@ internal fun NqrbCallIconButton(
     val colors = LocalNqrbColors.current
     IconButton(
         modifier = Modifier.size(48.dp).clip(CircleShape).background(
-            if (enabled) colors.accent else colors.accentSoft,
+            colors.accentSoft,
         ).semantics {
             contentDescription = label
             if (!enabled) disabled()
@@ -1440,7 +1497,7 @@ internal fun NqrbCallIconButton(
         NqrbIcon(
             NqrbGlyph.Call,
             null,
-            if (enabled) MaterialTheme.colorScheme.onPrimary else colors.textSecondary,
+            if (enabled) colors.accent else colors.disabledContent,
             Modifier.size(20.dp),
         )
     }
@@ -1466,7 +1523,7 @@ internal fun callableHistoryParticipant(
 }
 
 @Composable
-private fun ProfileScreen(strings: NqrbStrings, appState: NqrbAppState, contactBook: NqrbContactBookSnapshot) {
+private fun ProfileScreen(strings: NqrbStrings, appState: NqrbAppState, contactBook: NqrbContactBookSnapshot, ringtoneSelectionSupported: Boolean) {
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
     val colors = LocalNqrbColors.current
@@ -1504,7 +1561,7 @@ private fun ProfileScreen(strings: NqrbStrings, appState: NqrbAppState, contactB
             Column(Modifier.padding(NqrbSpacing.Md), verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Sm)) {
                 Text(strings.ringtoneTitle, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
                 Text(
-                    when (ringtone) {
+                    if (!ringtoneSelectionSupported) strings.ringtoneControlsUnavailable else when (ringtone) {
                         NqrbRingtone.Madar -> strings.ringtoneMadar
                         NqrbRingtone.Gentle -> strings.ringtoneGentle
                         NqrbRingtone.Classic -> strings.ringtoneClassic
@@ -1645,14 +1702,10 @@ private fun ProfileHero(
     val colors = LocalNqrbColors.current
     val identity = accountIdentityPresentation(strings, state)
     Box(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
-            .background(Brush.linearGradient(listOf(colors.elevatedSurface, colors.accentSoft)))
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+            .background(colors.surface)
             .padding(NqrbSpacing.Lg),
     ) {
-        Canvas(Modifier.align(Alignment.TopEnd).size(136.dp)) {
-            drawCircle(colors.accent.copy(alpha = .3f), radius = size.minDimension * .47f, style = Stroke(1.dp.toPx()))
-            drawCircle(colors.accent.copy(alpha = .23f), radius = size.minDimension * .32f, style = Stroke(1.dp.toPx()))
-        }
         Column(verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
             Box(Modifier.size(74.dp).clip(CircleShape).background(colors.callActionSurface), contentAlignment = Alignment.Center) {
                 Text(identity?.displayName?.take(1)?.uppercase().orEmpty(), style = MaterialTheme.typography.headlineSmall, color = colors.callActionContent)
@@ -1724,7 +1777,7 @@ private fun AccountIdentityCard(
     Surface(
         modifier = Modifier.fillMaxWidth(),
         color = colors.surface,
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(14.dp),
         border = androidx.compose.foundation.BorderStroke(1.dp, colors.border),
     ) {
         Column(
@@ -1775,72 +1828,119 @@ private fun HomeScreen(
     contactBook: NqrbContactBookSnapshot,
     chat: ChatSnapshot,
     microphoneBlocked: Boolean,
+    callTime: (String, String) -> NqrbCallTime,
 ) {
     val colors = LocalNqrbColors.current
+    val callSnapshot by appState.homeCallActivity.state.collectAsState()
+    val authentication by appState.identity.state.collectAsState()
+    val owner = (authentication as? FederatedAuthenticationState.SignedIn)?.session?.let {
+        com.botglobal.nqrb.app.state.NqrbHomeOwner(it.identity.applicationKey, it.identity.membershipId, it.identity.subjectId)
+    }
+    val homeCalls = callSnapshot.takeIf { owner != null && it.owner == owner }
     val privateDirectory = privateCallingDirectory(directory, contactBook)
     val presenceTime = rememberNqrbPresenceTime(privateDirectory.participants)
-    Column(
-        Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = NqrbSpacing.Lg, vertical = NqrbSpacing.Md),
-        verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md),
-    ) {
-        ProductHeader(strings, appState::openSettings)
-        Text(
-            strings.madarGreeting,
-            style = MaterialTheme.typography.bodyMedium,
-            color = colors.textSecondary,
-        )
-        if (privateDirectory.status == CallingDirectoryStatus.Ready && privateDirectory.participants.isNotEmpty()) {
-            MadarOrbit(strings, chatStrings, privateDirectory, contactBook, chat, appState, presenceTime)
-        } else {
-            MadarEmptyCircle(strings, appState)
-        }
-        Surface(
-            modifier = Modifier.fillMaxWidth().clickable(onClick = appState::openChats),
-            color = colors.elevatedSurface,
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            Row(
-                Modifier.padding(NqrbSpacing.Md),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(NqrbSpacing.Md),
-            ) {
-                Box(Modifier.size(50.dp).clip(RoundedCornerShape(13.dp)).background(colors.accentSoft), contentAlignment = Alignment.Center) {
-                    NqrbIcon(NqrbGlyph.Chat, chatStrings.chats, colors.accent, Modifier.size(25.dp))
-                }
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(NqrbSpacing.Sm)) {
-                        Text(chatStrings.chats, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-                        NqrbUnreadBadge(chat.totalUnreadCount, chatStrings.unreadCount(chat.totalUnreadCount))
+    var search by remember(owner) { mutableStateOf("") }
+    var filter by remember(owner) { mutableStateOf(NqrbHomeFilter.All) }
+    val rows = remember(directory, contactBook, chat, homeCalls?.rows, filter, search) {
+        nqrbHomeActivity(directory, contactBook, chat, homeCalls?.rows.orEmpty(), filter, search)
+    }
+    Column(Modifier.fillMaxSize().background(colors.surface)) {
+        Surface(color = colors.callActionSurface, contentColor = colors.callActionContent) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = NqrbSpacing.Lg, vertical = NqrbSpacing.Md),
+                verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    BrandMark(Modifier.size(44.dp))
+                    Spacer(Modifier.width(NqrbSpacing.Sm))
+                    Text(strings.welcomeProductName, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, color = colors.callActionContent)
+                    IconButton(onClick = appState::openSettings, modifier = Modifier.size(48.dp)) {
+                        NqrbIcon(NqrbGlyph.Settings, strings.openSettings, colors.callActionContent, Modifier.size(24.dp))
                     }
-                    Text(chatStrings.empty, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+                }
+                Text(strings.recentContact, style = MaterialTheme.typography.headlineSmall, color = colors.callActionContent)
+                OutlinedTextField(value = search, onValueChange = { search = it }, singleLine = true,
+                    label = { Text(strings.homeSearch) }, leadingIcon = { NqrbIcon(NqrbGlyph.Search, null, colors.textSecondary, Modifier.size(22.dp)) },
+                    trailingIcon = { if (search.isNotEmpty()) IconButton(onClick = { search = "" }) {
+                        NqrbIcon(NqrbGlyph.Close, strings.clearSearch, colors.textSecondary, Modifier.size(22.dp))
+                    } }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
+                    colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = colors.surface, unfocusedContainerColor = colors.surface,
+                        focusedTextColor = colors.textPrimary, unfocusedTextColor = colors.textPrimary,
+                        focusedLabelColor = colors.textSecondary, unfocusedLabelColor = colors.textSecondary,
+                        focusedBorderColor = colors.surface, unfocusedBorderColor = colors.surface))
+            }
+        }
+        androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth().padding(horizontal = NqrbSpacing.Md, vertical = NqrbSpacing.Xs),
+            horizontalArrangement = Arrangement.spacedBy(NqrbSpacing.Xs),
+            verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Xs)) {
+            listOf(NqrbHomeFilter.All to strings.homeAll, NqrbHomeFilter.Chats to chatStrings.chats, NqrbHomeFilter.Calls to strings.homeCalls).forEach { (value, label) ->
+                androidx.compose.material3.FilterChip(selected = filter == value, onClick = { filter = value }, label = { Text(label) },
+                    modifier = Modifier.heightIn(min = 48.dp))
+            }
+            TextButton(onClick = appState::openChats, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(strings.homeAllChats)
+                if (chat.totalUnreadCount > 0) Spacer(Modifier.width(NqrbSpacing.Xs))
+                NqrbUnreadBadge(chat.totalUnreadCount, chatStrings.unreadCount(chat.totalUnreadCount))
+            }
+        }
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = NqrbSpacing.Lg, vertical = NqrbSpacing.Xs)) {
+                if (microphoneBlocked) item("microphone") { InfoNote(strings.microphoneDenied) }
+                if (homeCalls?.failed == true || homeCalls?.offline == true) item("calls-status") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (homeCalls.offline) strings.homeCallsOffline else strings.homeCallsError,
+                            Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = colors.textSecondary)
+                        if (!homeCalls.offline) TextButton(onClick = appState::refreshHomeCallActivity) { Text(strings.retry) }
+                    }
+                }
+                if (privateDirectory.status in setOf(CallingDirectoryStatus.Idle, CallingDirectoryStatus.Loading)) item("loading") {
+                    NqrbListSkeleton(strings.callingDirectoryLoading)
+                }
+                if (privateDirectory.status == CallingDirectoryStatus.Error || privateDirectory.refreshFailed) item("directory-error") {
+                    NqrbStatePane(strings.callingDirectoryError, strings.savedContactsError,
+                        action = strings.retry, onAction = { appState.refreshContactBook(); appState.refreshCallingDirectory() })
+                }
+                if (rows.isEmpty() && privateDirectory.status !in setOf(CallingDirectoryStatus.Idle, CallingDirectoryStatus.Loading, CallingDirectoryStatus.Error)) item("empty") {
+                    NqrbStatePane(if (search.isNotBlank()) strings.contactSearchEmpty else strings.savedContactsEmpty,
+                        if (search.isNotBlank()) strings.homeSearch else strings.madarInviteBody,
+                        action = strings.addContact, onAction = { appState.selectTopLevel(NqrbDestination.People) })
+                }
+                items(rows.size, key = { rows[it].participant.membershipId }) { index ->
+                    val row = rows[index]
+                    val person = row.participant
+                    val presence = nqrbPresencePresentation(strings, person, false, presenceTime)
+                    val realtime = chatRealtimeActivityLabelForCounterpart(chat, person.membershipId, chatStrings)
+                    val preview = if (row.showCall && row.call != null) {
+                        listOf(directionLabel(strings, row.call.direction), outcomeLabel(strings, row.call.outcome),
+                            row.call.connectedDurationSeconds?.let(::formatDuration)).filterNotNull().joinToString(" · ")
+                    } else row.chat?.let { chatConversationPreview(it.latestMessage, it.pending, chatStrings) } ?: strings.noKnownActivity
+                    NqrbPersonRow(row.displayName, preview,
+                        row.timestamp?.let { chatRecencyLabel(callTime(it.toString(), if (chatStrings.arabic) "ar" else "en")) },
+                        chat.unreadCountForCounterpart(person.membershipId), chatStrings.unreadCount(chat.unreadCountForCounterpart(person.membershipId)),
+                        realtime ?: presence.label, realtime == null && presence.isOnline,
+                        chatStrings.openChatWith(row.displayName), strings.call, true,
+                        onChat = { appState.openChatWith(person.membershipId) }, onCall = { appState.requestOutgoingCall(person) })
+                }
+                if (homeCalls?.hasMore == true) item("older-calls") {
+                    TextButton(onClick = { appState.selectTopLevel(NqrbDestination.History) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                        Text(strings.olderCallsInHistory)
+                    }
+                }
+                item("invite") {
+                    TextButton(onClick = { appState.selectTopLevel(NqrbDestination.People) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                        NqrbIcon(NqrbGlyph.People, null, colors.accent, Modifier.size(22.dp))
+                        Spacer(Modifier.width(NqrbSpacing.Sm))
+                        Text(strings.addContact)
+                    }
+                }
+                item("refresh") {
+                    TextButton(onClick = { appState.refreshCallingDirectory(); appState.refreshHomeCallActivity() },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                        Text(strings.refreshCallingDirectory)
+                    }
                 }
             }
         }
-        if (privateDirectory.status == CallingDirectoryStatus.Ready) Surface(
-            modifier = Modifier.fillMaxWidth().clickable { appState.selectTopLevel(NqrbDestination.People) },
-            color = colors.elevatedSurface,
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            Row(
-                Modifier.padding(NqrbSpacing.Md),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(NqrbSpacing.Md),
-            ) {
-                Box(Modifier.size(50.dp).clip(RoundedCornerShape(13.dp)).background(colors.accentSoft), contentAlignment = Alignment.Center) {
-                    NqrbIcon(NqrbGlyph.People, strings.madarInviteTitle, colors.accent, Modifier.size(25.dp))
-                }
-                Column(Modifier.weight(1f)) {
-                    Text(strings.madarInviteTitle, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-                    Text(strings.madarInviteBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
-                }
-            }
-        }
-        CallingDirectorySection(strings, chatStrings, privateDirectory, contactBook, chat, appState, presenceTime)
-        if (microphoneBlocked) InfoNote(strings.microphoneDenied)
-        Spacer(Modifier.height(NqrbSpacing.Sm))
     }
 }
 
@@ -1896,150 +1996,6 @@ internal fun chatRealtimeActivityLabelForCounterpart(
     return snapshot.realtimeActivities[conversationId]?.let { chatRealtimeActivityLabel(it.activity, strings) }
 }
 
-
-@Composable
-private fun MadarEmptyCircle(strings: NqrbStrings, appState: NqrbAppState) {
-    val colors = LocalNqrbColors.current
-    Box(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
-            .background(Brush.linearGradient(listOf(colors.elevatedSurface, colors.accentSoft)))
-            .clickable { appState.selectTopLevel(NqrbDestination.People) }
-            .padding(NqrbSpacing.Lg),
-    ) {
-        Canvas(Modifier.align(Alignment.CenterEnd).size(130.dp)) {
-            drawCircle(colors.accent.copy(alpha = .32f), radius = size.minDimension * .46f, style = Stroke(1.dp.toPx()))
-            drawCircle(colors.accent.copy(alpha = .18f), radius = size.minDimension * .32f, style = Stroke(1.dp.toPx()))
-        }
-        Column(Modifier.fillMaxWidth(.68f), verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Sm)) {
-            NqrbIcon(NqrbGlyph.People, strings.madarInviteTitle, colors.accent, Modifier.size(32.dp))
-            Text(strings.madarInviteTitle, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-            Text(strings.madarInviteBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
-        }
-    }
-}
-
-@Composable
-private fun MadarOrbit(strings: NqrbStrings, chatStrings: NqrbChatStrings, directory: CallingDirectorySnapshot, contactBook: NqrbContactBookSnapshot, chat: ChatSnapshot, appState: NqrbAppState, presenceTime: Long) {
-    val colors = LocalNqrbColors.current
-    val people = if (directory.status == CallingDirectoryStatus.Ready) directory.participants.take(3) else emptyList()
-    Box(Modifier.fillMaxWidth().height(245.dp), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.size(217.dp)) {
-            drawCircle(colors.border, radius = size.minDimension * .48f, style = Stroke(1.dp.toPx()))
-            drawCircle(colors.border.copy(alpha = .8f), radius = size.minDimension * .34f, style = Stroke(1.dp.toPx()))
-        }
-        Box(
-            Modifier.size(74.dp).clip(CircleShape).background(colors.callActionSurface)
-                .clickable { appState.selectTopLevel(NqrbDestination.People) }
-                .semantics { role = Role.Button },
-            contentAlignment = Alignment.Center,
-        ) {
-            NqrbIcon(NqrbGlyph.Call, strings.madarCircleHint, colors.callActionContent, Modifier.size(31.dp))
-        }
-        people.getOrNull(0)?.let { person -> OrbitPerson(
-            person, strings, chatStrings, contactBook, Modifier.align(Alignment.TopStart).padding(start = 7.dp, top = 67.dp),
-            unreadCount = chat.unreadCountForCounterpart(person.membershipId),
-            realtimeActivityLabel = chatRealtimeActivityLabelForCounterpart(chat, person.membershipId, chatStrings),
-            presence = nqrbPresencePresentation(strings, person, contactBook.blockedAccounts.any { it.membershipId == person.membershipId }, presenceTime),
-            onCall = { appState.requestOutgoingCall(person) },
-            onMessage = { appState.openChatWith(person.membershipId) },
-        ) }
-        people.getOrNull(1)?.let { person -> OrbitPerson(
-            person, strings, chatStrings, contactBook, Modifier.align(Alignment.TopEnd).padding(end = 8.dp, top = 22.dp),
-            unreadCount = chat.unreadCountForCounterpart(person.membershipId),
-            realtimeActivityLabel = chatRealtimeActivityLabelForCounterpart(chat, person.membershipId, chatStrings),
-            presence = nqrbPresencePresentation(strings, person, contactBook.blockedAccounts.any { it.membershipId == person.membershipId }, presenceTime),
-            onCall = { appState.requestOutgoingCall(person) },
-            onMessage = { appState.openChatWith(person.membershipId) },
-        ) }
-        people.getOrNull(2)?.let { person -> OrbitPerson(
-            person, strings, chatStrings, contactBook, Modifier.align(Alignment.BottomEnd).padding(end = 25.dp, bottom = 31.dp),
-            unreadCount = chat.unreadCountForCounterpart(person.membershipId),
-            realtimeActivityLabel = chatRealtimeActivityLabelForCounterpart(chat, person.membershipId, chatStrings),
-            presence = nqrbPresencePresentation(strings, person, contactBook.blockedAccounts.any { it.membershipId == person.membershipId }, presenceTime),
-            onCall = { appState.requestOutgoingCall(person) },
-            onMessage = { appState.openChatWith(person.membershipId) },
-        ) }
-        Text(
-            strings.madarCircleHint,
-            Modifier.align(Alignment.BottomCenter),
-            style = MaterialTheme.typography.labelMedium,
-            color = colors.textSecondary,
-        )
-    }
-}
-
-@Composable
-private fun OrbitPerson(
-    participant: CallableParticipant,
-    strings: NqrbStrings,
-    chatStrings: NqrbChatStrings,
-    contactBook: NqrbContactBookSnapshot,
-    modifier: Modifier = Modifier,
-    unreadCount: Int,
-    realtimeActivityLabel: String? = null,
-    presence: NqrbPresencePresentation,
-    onCall: () -> Unit,
-    onMessage: () -> Unit,
-) {
-    val colors = LocalNqrbColors.current
-    val available = contactBook.blockedAccounts.none { it.membershipId == participant.membershipId }
-    val activityLabel = realtimeActivityLabel.takeIf { available }
-    val displayName = privateContactDisplayName(contactBook, participant.membershipId, participant.displayName)
-    Column(
-        modifier,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Box(
-            Modifier.size(48.dp).clip(CircleShape).background(colors.accentSoft).clickable(enabled = available, onClick = onCall).semantics {
-                role = Role.Button
-                contentDescription = "${strings.call}: $displayName"
-                if (!available) disabled()
-            },
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                displayName.trim().take(1).uppercase(),
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.accent,
-            )
-        }
-        Box(
-            Modifier.heightIn(min = 48.dp).widthIn(min = 72.dp, max = 112.dp).clickable(enabled = available, onClick = onMessage).semantics {
-                role = Role.Button
-                contentDescription = chatStrings.openChatWith(displayName)
-            },
-            contentAlignment = Alignment.TopCenter,
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    displayName.substringBefore(' ').take(10),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (available) colors.textPrimary else colors.textSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                (activityLabel ?: presence.label).let {
-                    Text(
-                        it,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = when {
-                            activityLabel != null -> colors.accent
-                            presence.isOnline -> colors.presenceOnline
-                            else -> colors.textSecondary
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            NqrbUnreadBadge(
-                unreadCount,
-                chatStrings.unreadCount(unreadCount),
-                Modifier.align(Alignment.TopEnd).absoluteOffset(x = 14.dp, y = (-9).dp),
-            )
-        }
-    }
-}
 
 @Composable
 private fun CallingDirectorySection(
@@ -2125,7 +2081,7 @@ private fun CallableParticipantCard(
         Surface(
             modifier = swipeModifier,
             color = colors.surface,
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(14.dp),
             border = androidx.compose.foundation.BorderStroke(1.dp, colors.border),
         ) {
             Row(
@@ -2182,13 +2138,22 @@ private fun CallableParticipantCard(
 
 @Composable
 private fun MicrophoneExplanationScreen(strings: NqrbStrings, appState: NqrbAppState) {
-    BrandedFlowFrame(strings, appState::openSettings) {
+    val currentNonce by appState.microphoneAttemptNonce.collectAsState()
+    val displayedNonce = currentNonce
+    MicrophoneExplanationContent(strings, appState::openSettings,
+        { appState.continueAfterMicrophoneExplanation(displayedNonce) },
+        { appState.cancelMicrophoneExplanation(displayedNonce) })
+}
+
+@Composable
+private fun MicrophoneExplanationContent(strings: NqrbStrings, onBack: () -> Unit, onContinue: () -> Unit, onCancel: () -> Unit) {
+    BrandedFlowFrame(strings, onBack) {
         FlowHero(NqrbGlyph.Microphone, strings.microphoneTitle, strings.microphoneBody)
         Button(
-            modifier = Modifier.fillMaxWidth().height(54.dp),
-            onClick = appState::continueAfterMicrophoneExplanation,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
+            onClick = onContinue,
         ) { Text(strings.continueCall) }
-        TextButton(onClick = appState::cancelMicrophoneExplanation, modifier = Modifier.fillMaxWidth()) {
+        TextButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
             Text(strings.cancel)
         }
     }
@@ -2201,18 +2166,78 @@ private fun InCallScreen(
     contactBook: NqrbContactBookSnapshot,
     appState: NqrbAppState,
     onMinimizeCall: () -> Unit,
+) = InCallControls(strings, call, contactBook, NqrbCallControls(
+    answer = { call.callId?.let(appState::requestAcceptIncomingCall) },
+    reject = { call.callId?.let(appState::rejectIncomingCall) },
+    end = { appState.endCall(CallTerminationReason.Local) },
+    mute = appState::setCallMuted, route = appState::requestCallRoute,
+    dismiss = appState::dismissCallStatus, confirm = appState::confirmIncomingCallPresented,
+), onMinimizeCall)
+
+/** Shared business controls; the restricted Android host never constructs a general AppState. */
+class NqrbCallControls(
+    val answer: () -> Unit, val reject: () -> Unit, val end: () -> Unit,
+    val mute: (Boolean) -> Unit, val route: (CallAudioRoute) -> Unit,
+    val dismiss: () -> Unit, val confirm: (com.botglobal.mobile.platform.calling.CallId) -> Unit = {},
+)
+
+@Composable
+fun NqrbCallOnlyScreen(
+    call: CallSessionSnapshot?, controls: NqrbCallControls, onLeave: () -> Unit,
+    permissionNonce: Long? = null, onContinue: (Long) -> Unit = {}, onCancel: (Long) -> Unit = {},
+    permissionBlocked: Boolean = false,
+) {
+    val strings = nqrbStrings("ar")
+    NqrbTheme(if (isSystemInDarkTheme()) ResolvedAppearance.Dark else ResolvedAppearance.Light) {
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+            Surface(Modifier.fillMaxSize(), color = LocalNqrbColors.current.background) {
+                Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                NqrbSystemBackHandler(true, onLeave)
+                when {
+                    call == null -> RestoringSessionScreen(strings)
+                    permissionNonce != null -> MicrophoneExplanationContent(strings, onLeave,
+                        { onContinue(permissionNonce) }, { onCancel(permissionNonce) })
+                    permissionBlocked -> Column(Modifier.fillMaxSize().padding(NqrbSpacing.Lg),
+                        verticalArrangement = Arrangement.Center) {
+                        Text(strings.microphoneBody)
+                        Button(onClick = onLeave) { Text(strings.back) }
+                    }
+                    else -> InCallControls(strings, call, NqrbContactBookSnapshot(), controls, onLeave)
+                }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InCallControls(
+    strings: NqrbStrings,
+    call: CallSessionSnapshot,
+    contactBook: NqrbContactBookSnapshot,
+    controls: NqrbCallControls,
+    onMinimizeCall: () -> Unit,
 ) {
     val colors = LocalNqrbColors.current
-    LaunchedEffect(call.callId, call.direction, call.state) {
+    val presentationProof = LocalNqrbIncomingPresentation.current
+    var laidOut by remember(call.callId) { mutableStateOf(false) }
+    androidx.compose.runtime.DisposableEffect(call.callId, presentationProof) {
+        onDispose { call.callId?.let { presentationProof?.invoke(it, false) } }
+    }
+    LaunchedEffect(call.callId, call.direction, call.state, laidOut, presentationProof) {
         val callId = call.callId
         if (callId != null && call.direction == CallDirection.Incoming &&
             call.state in setOf(CallState.Ringing, CallState.Answering, CallState.Connecting)) {
-            appState.confirmIncomingCallPresented(callId)
+            if (presentationProof == null) controls.confirm(callId)
+            else if (laidOut) {
+                androidx.compose.runtime.withFrameNanos { }
+                presentationProof(callId, true)
+            }
         }
     }
     val displayName = call.participant?.let { privateContactDisplayName(contactBook, it.membershipId, it.displayName) }.orEmpty()
     val presentation = nqrbCallPresentation(strings, call)
-    Box(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize().onGloballyPositioned { laidOut = it.size.width > 0 && it.size.height > 0 }) {
         if (canMinimizeCall(call.state)) {
             TextButton(
                 onClick = onMinimizeCall,
@@ -2225,15 +2250,15 @@ private fun InCallScreen(
             }
         }
         Column(
-            Modifier.align(Alignment.Center).fillMaxWidth().padding(NqrbSpacing.Lg),
+            Modifier.align(Alignment.TopCenter).widthIn(max = 560.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = NqrbSpacing.Lg, vertical = 88.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
             Box(
-                Modifier.size(88.dp).clip(CircleShape).background(colors.accentSoft),
+                Modifier.size(112.dp).clip(CircleShape).background(colors.accentSoft),
                 contentAlignment = Alignment.Center,
             ) {
-                NqrbIcon(NqrbGlyph.Profile, displayName, colors.accent, Modifier.size(46.dp))
+                Text(displayName.take(1), style = MaterialTheme.typography.displaySmall, color = colors.accent)
             }
             Spacer(Modifier.height(NqrbSpacing.Lg))
             Text(
@@ -2260,24 +2285,24 @@ private fun InCallScreen(
             Spacer(Modifier.height(NqrbSpacing.Xl))
             if (presentation.terminal) {
                 Button(
-                    onClick = appState::dismissCallStatus,
+                    onClick = controls.dismiss,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 ) { Text(strings.back) }
             } else if (call.direction == CallDirection.Incoming && call.state == CallState.Ringing) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
                     CallControl(NqrbGlyph.Call, strings.answerCall, selected = true) {
-                        appState.requestAcceptIncomingCall()
+                        controls.answer()
                     }
                     CallControl(NqrbGlyph.Call, strings.declineCall, selected = true, destructive = true) {
-                        appState.rejectIncomingCall()
+                        controls.reject()
                     }
                 }
-            } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            } else androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
                 CallControl(
                     glyph = if (call.media.muted) NqrbGlyph.MicrophoneOff else NqrbGlyph.Microphone,
                     label = if (call.media.muted) strings.unmute else strings.mute,
                     selected = call.media.muted,
-                ) { appState.setCallMuted(!call.media.muted) }
+                ) { controls.mute(!call.media.muted) }
                 val routeTarget = call.media.speakerControlTarget()
                 CallControl(
                     glyph = NqrbGlyph.Speaker,
@@ -2290,10 +2315,10 @@ private fun InCallScreen(
                     selected = call.media.route == CallAudioRoute.Speaker,
                     enabled = routeTarget != null,
                 ) {
-                    routeTarget?.let(appState::requestCallRoute)
+                    routeTarget?.let(controls.route)
                 }
                 CallControl(NqrbGlyph.Call, strings.endCall, selected = true, destructive = true) {
-                    appState.endCall(CallTerminationReason.Local)
+                    controls.end()
                 }
             }
         }
@@ -2367,191 +2392,35 @@ private fun CallControl(
 ) {
     val colors = LocalNqrbColors.current
     val color = when {
-        destructive -> colors.destructive
+        destructive -> MaterialTheme.colorScheme.onError
         selected -> colors.accent
         else -> colors.textPrimary
     }
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(Modifier.widthIn(max = 144.dp).padding(horizontal = NqrbSpacing.Sm), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Sm)) {
         IconButton(
-            modifier = Modifier.size(58.dp).clip(CircleShape).background(if (selected) colors.accentSoft else colors.surface),
+            modifier = Modifier.size(64.dp).clip(CircleShape).background(if (destructive) colors.destructive else colors.accentSoft).semantics { this.selected = selected },
             enabled = enabled,
             onClick = onClick,
         ) { NqrbIcon(glyph, label, color, Modifier.size(28.dp)) }
-        Text(label, style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
+        Text(label, style = MaterialTheme.typography.labelMedium, color = colors.textSecondary, textAlign = TextAlign.Center)
     }
 }
 
 @Composable
-private fun ProductHeader(strings: NqrbStrings, onSettings: () -> Unit) {
+private fun ProductHeader(strings: NqrbStrings, onSettings: (() -> Unit)?) {
     val colors = LocalNqrbColors.current
     Row(
         Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        BrandMark(Modifier.size(44.dp), colors.accent)
+        BrandMark(Modifier.size(44.dp))
         Spacer(Modifier.width(NqrbSpacing.Sm))
         Column(Modifier.weight(1f)) {
             Text(strings.productName, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
             Text(strings.productNameArabic, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
         }
-        IconButton(onClick = onSettings) {
+        if (onSettings != null) IconButton(onClick = onSettings, modifier = Modifier.size(48.dp)) {
             NqrbIcon(NqrbGlyph.Settings, strings.openSettings, colors.textPrimary, Modifier.size(25.dp))
-        }
-    }
-}
-
-@Composable
-internal fun BrandMark(modifier: Modifier, tint: Color) {
-    val colors = LocalNqrbColors.current
-    Canvas(modifier) {
-        fun x(value: Float) = size.width * value / 108f
-        fun y(value: Float) = size.height * value / 108f
-        fun point(px: Float, py: Float) = Offset(x(px), y(py))
-        val strokeWidth = size.minDimension * 3.4f / 108f
-        val bridgeWidth = size.minDimension * 5.2f / 108f
-        val dotRadius = size.minDimension * 5.2f / 108f
-        val left = point(12f, 62.6f)
-        val right = point(96f, 62.6f)
-        val bridge = Path().apply {
-            moveTo(left.x, y(68.6f))
-            cubicTo(x(30f), y(84f), x(78f), y(84f), right.x, y(68.6f))
-        }
-        drawPath(bridge, colors.positive, style = Stroke(bridgeWidth, cap = StrokeCap.Round))
-        drawCircle(tint, dotRadius, left)
-        drawCircle(tint.copy(alpha = .82f), dotRadius, right)
-        fun letterLine(startX: Float, startY: Float, endX: Float, endY: Float) {
-            drawLine(colors.textPrimary, point(startX, startY), point(endX, endY), strokeWidth, StrokeCap.Round)
-        }
-        letterLine(24f, 44f, 24f, 61f)
-        letterLine(24f, 44f, 34f, 61f)
-        letterLine(34f, 44f, 34f, 61f)
-        drawCircle(colors.textPrimary, size.minDimension * 6f / 108f, point(47f, 55f), style = Stroke(strokeWidth))
-        letterLine(51.5f, 59f, 56f, 64.5f)
-        letterLine(60f, 61f, 60f, 49f)
-        val rShoulder = Path().apply {
-            moveTo(x(60f), y(52f))
-            cubicTo(x(62.5f), y(49f), x(66.5f), y(48.5f), x(69f), y(50.5f))
-        }
-        drawPath(rShoulder, colors.textPrimary, style = Stroke(strokeWidth, cap = StrokeCap.Round))
-        letterLine(72.5f, 44f, 72.5f, 61f)
-        val upperB = Path().apply {
-            moveTo(x(72.5f), y(44f))
-            lineTo(x(78.2f), y(44f))
-            cubicTo(x(81.9f), y(44f), x(83.5f), y(46.2f), x(83.5f), y(49f))
-            cubicTo(x(83.5f), y(51.7f), x(81.5f), y(53.4f), x(78.2f), y(53.4f))
-            lineTo(x(72.5f), y(53.4f))
-        }
-        val lowerB = Path().apply {
-            moveTo(x(72.5f), y(53.4f))
-            lineTo(x(78.8f), y(53.4f))
-            cubicTo(x(82.8f), y(53.4f), x(84f), y(55.6f), x(84f), y(58.4f))
-            cubicTo(x(84f), y(61.2f), x(82.5f), y(63.2f), x(78.8f), y(63.2f))
-            lineTo(x(72.5f), y(63.2f))
-        }
-        drawPath(upperB, colors.textPrimary, style = Stroke(strokeWidth, cap = StrokeCap.Round))
-        drawPath(lowerB, colors.textPrimary, style = Stroke(strokeWidth, cap = StrokeCap.Round))
-    }
-}
-
-@Composable
-private fun HeroCard(strings: NqrbStrings) {
-    val colors = LocalNqrbColors.current
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        color = colors.surface.copy(alpha = .93f),
-        shape = RoundedCornerShape(30.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, colors.border),
-        shadowElevation = 10.dp,
-    ) {
-        Column(
-            Modifier.padding(horizontal = NqrbSpacing.Lg, vertical = NqrbSpacing.Xl),
-            verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md),
-        ) {
-            Text(
-                strings.heroEyebrow,
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.accent,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(strings.heroTitle, style = MaterialTheme.typography.displaySmall, color = colors.textPrimary)
-            Text(strings.heroBody, style = MaterialTheme.typography.bodyLarge, color = colors.textSecondary)
-        }
-    }
-}
-
-@Composable
-private fun FoundationStatus(strings: NqrbStrings) {
-    val colors = LocalNqrbColors.current
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(20.dp))
-            .background(colors.accentSoft)
-            .padding(NqrbSpacing.Md),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        NqrbIcon(NqrbGlyph.Verified, strings.foundationStatus, colors.positive, Modifier.size(26.dp))
-        Spacer(Modifier.width(NqrbSpacing.Md))
-        Column {
-            Text(strings.foundationStatus, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-            Text(strings.foundationStatusBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
-        }
-    }
-}
-
-@Composable
-private fun ConceptCard(
-    glyph: NqrbGlyph,
-    title: String,
-    body: String,
-    iconDescription: String,
-    onClick: (() -> Unit)? = null,
-) {
-    val colors = LocalNqrbColors.current
-    Surface(
-        modifier = if (onClick == null) Modifier else Modifier.clickable(onClick = onClick),
-        color = colors.elevatedSurface,
-        shape = RoundedCornerShape(22.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, colors.border),
-    ) {
-        Row(
-            Modifier.fillMaxWidth().padding(NqrbSpacing.Md),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                Modifier.size(52.dp).clip(CircleShape).background(colors.accentSoft),
-                contentAlignment = Alignment.Center,
-            ) {
-                NqrbIcon(glyph, iconDescription, colors.accent, Modifier.size(26.dp))
-            }
-            Spacer(Modifier.width(NqrbSpacing.Md))
-            Column(Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-                Spacer(Modifier.height(NqrbSpacing.Xs))
-                Text(body, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
-            }
-        }
-    }
-}
-
-@Composable
-private fun PlaceholderScreen(title: String, body: String, strings: NqrbStrings, onSettings: () -> Unit) {
-    val colors = LocalNqrbColors.current
-    Column(
-        Modifier.fillMaxSize().padding(NqrbSpacing.Lg),
-        verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Lg),
-    ) {
-        ProductHeader(strings, onSettings)
-        Surface(
-            Modifier.fillMaxWidth(),
-            color = colors.surface,
-            shape = RoundedCornerShape(28.dp),
-            border = androidx.compose.foundation.BorderStroke(1.dp, colors.border),
-        ) {
-            Column(Modifier.padding(NqrbSpacing.Xl), verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Sm)) {
-                Text(title, style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
-                Text(body, style = MaterialTheme.typography.bodyLarge, color = colors.textSecondary)
-            }
         }
     }
 }
@@ -2563,9 +2432,10 @@ private fun SettingsScreen(
     appState: NqrbAppState,
     layoutDirection: LayoutDirection,
     activity: CallActivitySnapshot,
-    onPreviewRingtone: (NqrbRingtone) -> Unit,
-    onChoosePhoneRingtone: () -> Unit,
-    notificationsEnabled: Boolean,
+    onSelectRingtone: ((NqrbRingtone) -> Unit)?,
+    onPreviewRingtone: ((NqrbRingtone) -> Unit)?,
+    onChoosePhoneRingtone: (() -> Unit)?,
+    notificationsEnabled: Boolean?,
     onOpenNotificationSettings: () -> Unit,
     callTime: (String, String) -> NqrbCallTime,
 ) {
@@ -2586,18 +2456,7 @@ private fun SettingsScreen(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(NqrbSpacing.Lg),
         verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Lg),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { appState.navigation.navigateBack() }) {
-                NqrbIcon(
-                    NqrbGlyph.Back,
-                    strings.back,
-                    colors.textPrimary,
-                    Modifier.size(24.dp).scale(if (layoutDirection == LayoutDirection.Rtl) -1f else 1f, 1f),
-                )
-            }
-            Spacer(Modifier.width(NqrbSpacing.Sm))
-            Text(strings.settings, style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
-        }
+        NqrbAppBar(strings.settings, strings.back, { appState.navigation.navigateBack() })
         SettingsGroup(strings.language, NqrbGlyph.Language, strings.language) {
             ChoiceRow(
                 options = listOf("ar" to strings.arabic, "en" to strings.english),
@@ -2619,43 +2478,47 @@ private fun SettingsScreen(
             )
         }
         SettingsGroup(strings.ringtoneTitle, NqrbGlyph.Ringtone, strings.ringtoneTitle) {
-            Text(strings.ringtoneBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
-            listOf(
-                NqrbRingtone.Madar to strings.ringtoneMadar,
-                NqrbRingtone.Gentle to strings.ringtoneGentle,
-                NqrbRingtone.Classic to strings.ringtoneClassic,
-                NqrbRingtone.Clear to strings.ringtoneClear,
-                NqrbRingtone.Pulse to strings.ringtonePulse,
-            ).forEach { (choice, label) ->
+            if (onSelectRingtone == null) {
+                Text(strings.ringtoneControlsUnavailable, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+            } else {
+                Text(strings.ringtoneBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+                listOf(
+                    NqrbRingtone.Madar to strings.ringtoneMadar,
+                    NqrbRingtone.Gentle to strings.ringtoneGentle,
+                    NqrbRingtone.Classic to strings.ringtoneClassic,
+                    NqrbRingtone.Clear to strings.ringtoneClear,
+                    NqrbRingtone.Pulse to strings.ringtonePulse,
+                ).forEach { (choice, label) ->
+                    RingtoneChoice(
+                        label = label,
+                        selected = ringtone == choice,
+                        previewLabel = strings.previewRingtone,
+                        previewDescription = "${strings.previewRingtone}: $label",
+                        onSelect = { onSelectRingtone(choice) },
+                        onPreview = onPreviewRingtone?.let { preview -> { preview(choice) } },
+                    )
+                }
                 RingtoneChoice(
-                    label = label,
-                    selected = ringtone == choice,
+                    label = if (ringtone == NqrbRingtone.Device) phoneRingtoneName ?: strings.ringtoneDevice
+                        else strings.choosePhoneRingtone,
+                    selected = ringtone == NqrbRingtone.Device,
                     previewLabel = strings.previewRingtone,
-                    previewDescription = "${strings.previewRingtone}: $label",
-                    onSelect = { appState.ringtone.select(choice) },
-                    onPreview = { onPreviewRingtone(choice) },
+                    previewDescription = "${strings.previewRingtone}: ${phoneRingtoneName ?: strings.ringtoneDevice}",
+                    onSelect = onChoosePhoneRingtone,
+                    onPreview = onPreviewRingtone?.let { preview -> { preview(NqrbRingtone.Device) } },
                 )
             }
-            RingtoneChoice(
-                label = if (ringtone == NqrbRingtone.Device) phoneRingtoneName ?: strings.ringtoneDevice
-                    else strings.choosePhoneRingtone,
-                selected = ringtone == NqrbRingtone.Device,
-                previewLabel = strings.previewRingtone,
-                previewDescription = "${strings.previewRingtone}: ${phoneRingtoneName ?: strings.ringtoneDevice}",
-                onSelect = onChoosePhoneRingtone,
-                onPreview = { onPreviewRingtone(NqrbRingtone.Device) },
-            )
         }
-        if (!notificationsEnabled) SettingsGroup(strings.notificationsTitle, NqrbGlyph.Call, strings.notificationsTitle) {
-            Text(strings.notificationsDisabledBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
-            Button(modifier = Modifier.fillMaxWidth().height(48.dp), onClick = onOpenNotificationSettings) {
+        if (notificationsEnabled != true) SettingsGroup(strings.notificationsTitle, NqrbGlyph.Call, strings.notificationsTitle) {
+            Text(if (notificationsEnabled == null) strings.notificationStatusUnknown else strings.notificationsDisabledBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+            Button(modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), onClick = onOpenNotificationSettings) {
                 Text(strings.openNotificationSettings)
             }
         }
         SettingsGroup(strings.privacyAndSupport, NqrbGlyph.Link, strings.privacyAndSupport) {
             nqrbPublicLinks(strings).forEach { link ->
                 TextButton(
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     onClick = { uriHandler.openUri(link.url) },
                 ) {
                     Text(link.label)
@@ -2705,24 +2568,27 @@ private fun RingtoneChoice(
     selected: Boolean,
     previewLabel: String,
     previewDescription: String,
-    onSelect: () -> Unit,
-    onPreview: () -> Unit,
+    onSelect: (() -> Unit)?,
+    onPreview: (() -> Unit)?,
 ) {
     val colors = LocalNqrbColors.current
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
             .background(if (selected) colors.accentSoft else colors.elevatedSurface)
-            .clickable(onClick = onSelect)
+            .clickable(enabled = onSelect != null, onClick = { onSelect?.invoke() })
             .padding(horizontal = NqrbSpacing.Sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         RadioButton(selected = selected, onClick = null)
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = colors.textPrimary)
-        TextButton(onClick = onPreview, modifier = Modifier.semantics { contentDescription = previewDescription }) {
+        TextButton(onClick = { onPreview?.invoke() }, enabled = onPreview != null, modifier = Modifier.semantics { contentDescription = previewDescription }) {
             Text(previewLabel)
         }
     }
 }
+
+/** Offset pages can overlap when new calls arrive. Keep the first server-ordered row per call. */
+internal fun stableCallHistoryRows(history: List<CallHistoryItem>): List<CallHistoryItem> = history.distinctBy { it.callId }
 
 @Composable
 private fun CallHistoryScreen(
@@ -2736,23 +2602,30 @@ private fun CallHistoryScreen(
 ) {
     val colors = LocalNqrbColors.current
     val addedFromHistory by appState.addedHistoryContactCalls.collectAsState()
+    val historyRows = remember(activity.history) { stableCallHistoryRows(activity.history) }
     activity.selected?.let { detail -> CallDetailScreen(strings, languageTag, appState, contactBook, detail, callTime); return }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(NqrbSpacing.Lg),
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(NqrbSpacing.Lg),
         verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
-        ProductHeader(strings, appState::openSettings)
-        Text(strings.historyTitle, style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
-        Text(strings.historyBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
-        HistoryFilterRow(strings, activity.historyFilter, appState::selectCallHistoryFilter)
-        if (activity.historyRefreshFailed) InfoNote(strings.historyError)
-        if (activity.history.any { callableHistoryParticipant(it) != null }) InfoNote(strings.swipeToCallHint)
-        if (contactBook.mutationState == NqrbContactMutationState.Error) InfoNote(strings.contactAddUnavailable)
-        when (activity.historyState) {
-            CallActivityLoadState.Idle, CallActivityLoadState.Loading -> NqrbListSkeleton(strings.historyLoading)
-            CallActivityLoadState.Empty -> InfoNote(strings.historyEmpty)
-            CallActivityLoadState.Error -> { InfoNote(strings.historyError); DirectoryRefreshAction(strings.retry, appState::refreshCallHistory) }
-            CallActivityLoadState.Ready -> {
-                var previousDay: String? = null
-                activity.history.forEach { item ->
+        item("history-heading") {
+            Column(verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
+                ProductHeader(strings, appState::openSettings)
+                Text(strings.historyTitle, style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
+                Text(strings.historyBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+                HistoryFilterRow(strings, activity.historyFilter, appState::selectCallHistoryFilter)
+                if (activity.historyRefreshFailed) InfoNote(strings.historyError)
+                if (historyRows.any { callableHistoryParticipant(it) != null }) InfoNote(strings.swipeToCallHint)
+                if (contactBook.mutationState == NqrbContactMutationState.Error) InfoNote(strings.contactAddUnavailable)
+                when (activity.historyState) {
+                    CallActivityLoadState.Idle, CallActivityLoadState.Loading -> NqrbListSkeleton(strings.historyLoading)
+                    CallActivityLoadState.Empty -> InfoNote(strings.historyEmpty)
+                    CallActivityLoadState.Error -> { InfoNote(strings.historyError); DirectoryRefreshAction(strings.retry, appState::refreshCallHistory) }
+                    CallActivityLoadState.Ready -> Unit
+                }
+            }
+        }
+        if (activity.historyState == CallActivityLoadState.Ready) {
+                itemsIndexed(historyRows, key = { _, item -> item.callId }) { index, item ->
+                    val previousDay = historyRows.getOrNull(index - 1)?.let { callTime(it.startedAtUtc, languageTag).dayKey }
                     val callable = callableHistoryParticipant(item)?.takeUnless {
                         contactBook.blockedAccounts.any { blocked -> blocked.membershipId == it.membershipId }
                     }
@@ -2766,7 +2639,6 @@ private fun CallHistoryScreen(
                             style = MaterialTheme.typography.titleMedium,
                             color = colors.textSecondary,
                         )
-                        previousDay = whenLocal.dayKey
                     }
                     NqrbSwipeToCallBox(strings.call, callable != null, { callable?.let(appState::requestOutgoingCall) }) { swipeModifier ->
                         Surface(
@@ -2833,10 +2705,10 @@ private fun CallHistoryScreen(
                         }
                     }
                 }
-            }
         }
-        if (activity.historyState == CallActivityLoadState.Ready && activity.historyHasMore)
+        if (activity.historyState == CallActivityLoadState.Ready && activity.historyHasMore) item("history-more") {
             DirectoryRefreshAction(strings.loadMore, appState::loadMoreCallHistory)
+        }
     }
 }
 
@@ -2849,17 +2721,19 @@ private fun NotificationsScreen(
 ) {
     val colors = LocalNqrbColors.current
     LaunchedEffect(Unit) { appState.markAllNotificationsRead() }
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(NqrbSpacing.Lg),
-        verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md),
-    ) {
-        ProductHeader(strings, appState::openSettings)
-        Text(strings.notificationInboxTitle, style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
-        Text(strings.notificationInboxBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
-        if (notifications.isEmpty()) {
-            InfoNote(strings.notificationInboxEmpty)
-        } else {
-            notifications.forEach { notification ->
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(NqrbSpacing.Lg),
+        verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
+        item("notifications-heading") {
+            Column(verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
+                ProductHeader(strings, appState::openSettings)
+                Text(strings.notificationInboxTitle, style = MaterialTheme.typography.headlineSmall, color = colors.textPrimary)
+                Text(strings.notificationInboxBody, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+                if (notifications.isEmpty()) {
+                    InfoNote(strings.notificationInboxEmpty)
+                }
+            }
+        }
+            items(notifications, key = { it.id }) { notification ->
                 val conversationId = notification.chatConversationId()
                 Surface(
                     modifier = Modifier.fillMaxWidth().then(
@@ -2896,7 +2770,6 @@ private fun NotificationsScreen(
                     }
                 }
             }
-        }
     }
 }
 
@@ -2936,31 +2809,10 @@ private fun HistoryFilterRow(
         CallHistoryFilter.Incoming to strings.incoming,
         CallHistoryFilter.Outgoing to strings.outgoing,
     )
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(NqrbSpacing.Xs)) {
+    androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(NqrbSpacing.Xs)) {
         filters.forEach { (filter, label) ->
-            val isSelected = filter == selected
-            Surface(
-                modifier = Modifier.weight(1f).semantics {
-                    this.selected = isSelected
-                    role = Role.Button
-                },
-                color = if (isSelected) LocalNqrbColors.current.accentSoft else Color.Transparent,
-                shape = RoundedCornerShape(12.dp),
-                border = if (isSelected) androidx.compose.foundation.BorderStroke(1.dp, LocalNqrbColors.current.accent) else null,
-            ) {
-                TextButton(
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = { onSelect(filter) },
-                    contentPadding = PaddingValues(horizontal = NqrbSpacing.Xs),
-                ) {
-                    Text(
-                        label,
-                        color = if (isSelected) LocalNqrbColors.current.accent else LocalNqrbColors.current.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
+            androidx.compose.material3.FilterChip(selected = filter == selected, onClick = { onSelect(filter) },
+                label = { Text(label) }, modifier = Modifier.heightIn(min = 48.dp))
         }
     }
 }
@@ -2995,7 +2847,7 @@ private fun CallDetailScreen(strings: NqrbStrings, languageTag: String, appState
             counterpartId?.let { it in addedFromHistory } == true
         if (shouldShowHistoryContactAdd(detail.isGuestCall, detail.isSavedContact,
                 detail.canAddContact, addedLocally)) Button(
-            modifier = Modifier.fillMaxWidth().height(48.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             enabled = contactBook.mutationState != NqrbContactMutationState.Saving,
             onClick = { appState.addNqrbContactFromCallHistory(detail.callId, counterpartId) },
         ) { Text(strings.addFromHistory) }
@@ -3038,13 +2890,7 @@ private fun CallDetailScreen(strings: NqrbStrings, languageTag: String, appState
 
 @Composable
 private fun ParticipantAvatar(displayName: String) {
-    val colors = LocalNqrbColors.current
-    Box(
-        Modifier.size(46.dp).clip(CircleShape).background(colors.accentSoft),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(displayName.trim().take(1).uppercase(), color = colors.accent, fontWeight = FontWeight.Bold)
-    }
+    NqrbAvatar(displayName)
 }
 
 @Composable private fun UsageLine(label: String, bytes: Long) {
@@ -3074,22 +2920,7 @@ private fun outcomeLabel(strings: NqrbStrings, value: String?) = when (value?.lo
 
 @Composable
 private fun SettingsGroup(title: String, glyph: NqrbGlyph, iconDescription: String, content: @Composable () -> Unit) {
-    val colors = LocalNqrbColors.current
-    Surface(
-        Modifier.fillMaxWidth(),
-        color = colors.surface,
-        shape = RoundedCornerShape(24.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, colors.border),
-    ) {
-        Column(Modifier.padding(NqrbSpacing.Md), verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Md)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                NqrbIcon(glyph, iconDescription, colors.accent, Modifier.size(24.dp))
-                Spacer(Modifier.width(NqrbSpacing.Sm))
-                Text(title, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-            }
-            content()
-        }
-    }
+    NqrbSettingsSection(title, glyph, content)
 }
 
 @Composable
@@ -3099,14 +2930,14 @@ private fun <T> ChoiceRow(
     selectedDescription: String,
     onSelect: (T) -> Unit,
 ) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(NqrbSpacing.Sm)) {
+    androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(NqrbSpacing.Sm), verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Xs)) {
         options.forEach { (value, label) ->
             val isSelected = value == selected
             Choice(
                 label = label,
                 isSelected = isSelected,
                 selectedDescription = selectedDescription,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.heightIn(min = 48.dp),
                 onClick = { onSelect(value) },
             )
         }
@@ -3155,79 +2986,16 @@ private fun NqrbBottomBar(
     missedCallBadgeCount: Int,
     onSelect: (NqrbDestination) -> Unit,
 ) {
-    val colors = LocalNqrbColors.current
-    val items = listOf(
-        BottomNavItem(NqrbDestination.Home, NqrbGlyph.Home, strings.home),
-        BottomNavItem(NqrbDestination.History, NqrbGlyph.History, strings.history, missedCallBadgeCount),
-        BottomNavItem(NqrbDestination.Notifications, NqrbGlyph.Notifications, strings.notifications, notifications.count { !it.isRead }),
-        BottomNavItem(NqrbDestination.People, NqrbGlyph.People, strings.people),
-        BottomNavItem(NqrbDestination.Profile, NqrbGlyph.Profile, strings.profile),
-    )
-    Surface(color = colors.surface, shadowElevation = 16.dp) {
-        Row(
-            Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 8.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            items.forEach { item ->
-                BottomItem(item, current == item.destination, colors, onSelect)
-            }
-        }
-    }
+    NqrbPrimaryNavigation(nqrbNavigationItems(strings, notifications, missedCallBadgeCount), current, false, onSelect)
 }
 
-private data class BottomNavItem(
-    val destination: NqrbDestination,
-    val glyph: NqrbGlyph,
-    val label: String,
-    val badgeCount: Int = 0,
+private fun nqrbNavigationItems(strings: NqrbStrings, notifications: List<SemanticNotification>, missed: Int) = listOf(
+    NqrbNavigationItem(NqrbDestination.Home, NqrbGlyph.Chat, strings.home),
+    NqrbNavigationItem(NqrbDestination.History, NqrbGlyph.Call, strings.history, missed),
+    NqrbNavigationItem(NqrbDestination.People, NqrbGlyph.People, strings.people),
+    NqrbNavigationItem(NqrbDestination.Notifications, NqrbGlyph.Notifications, strings.notifications, notifications.count { !it.isRead }),
+    NqrbNavigationItem(NqrbDestination.Profile, NqrbGlyph.Profile, strings.profile),
 )
-
-@Composable
-private fun BottomItem(
-    item: BottomNavItem,
-    isSelected: Boolean,
-    colors: NqrbColors,
-    onSelect: (NqrbDestination) -> Unit,
-) {
-    Column(
-        Modifier
-            .clip(RoundedCornerShape(14.dp))
-            .clickable { onSelect(item.destination) }
-            .semantics {
-                role = Role.Tab
-                selected = isSelected
-            }
-            .padding(horizontal = 6.dp, vertical = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-        Box {
-            NqrbIcon(item.glyph, item.label, if (isSelected) colors.accent else colors.textSecondary, Modifier.size(23.dp))
-            if (item.badgeCount > 0) {
-                Surface(
-                    modifier = Modifier.align(Alignment.TopEnd).absoluteOffset(x = 9.dp, y = (-6).dp),
-                    color = colors.destructive,
-                    shape = CircleShape,
-                ) {
-                    Text(
-                        if (item.badgeCount > 9) "9+" else item.badgeCount.toString(),
-                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
-        }
-        Text(
-            item.label,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (isSelected) colors.accent else colors.textSecondary,
-            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-        )
-    }
-}
 
 @Composable
 internal expect fun NqrbSystemBackHandler(enabled: Boolean, onBack: () -> Unit)

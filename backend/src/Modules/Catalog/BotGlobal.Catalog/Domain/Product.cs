@@ -166,6 +166,8 @@ public sealed partial class Product
             throw new CatalogDomainException("Published products require English and Arabic localizations.");
         }
 
+        ValidateBilingualPublicContent();
+
         PublicationStatus = PublicationStatus.Published;
         PublishedAtUtc = publishedAtUtc;
         IsFeatured = isFeatured;
@@ -197,6 +199,59 @@ public sealed partial class Product
         if (PublicationStatus != PublicationStatus.Draft || PublishedAtUtc.HasValue)
         {
             throw new CatalogDomainException("Product category and slug are immutable after first publication.");
+        }
+    }
+
+    private void ValidateBilingualPublicContent()
+    {
+        var english = _localizations.Single(item => item.Language == "en");
+        var arabic = _localizations.Single(item => item.Language == "ar");
+
+        ValidateOptionalPair(
+            english.DisplayStatus,
+            arabic.DisplayStatus,
+            "display status");
+        ValidateCollectionPair(
+            english.Platforms,
+            arabic.Platforms,
+            "platforms");
+        ValidateCollectionPair(
+            english.Technologies,
+            arabic.Technologies,
+            "technologies");
+
+        foreach (var link in _links)
+        {
+            ValidateOptionalPair(link.LabelEn, link.LabelAr, "link label");
+        }
+
+        foreach (var media in _media)
+        {
+            ValidateOptionalPair(media.AltTextEn, media.AltTextAr, "media alt text");
+        }
+    }
+
+    private static void ValidateOptionalPair(
+        string? english,
+        string? arabic,
+        string fieldName)
+    {
+        if ((english is null) != (arabic is null))
+        {
+            throw new CatalogDomainException(
+                $"Published products require both English and Arabic {fieldName}, or neither.");
+        }
+    }
+
+    private static void ValidateCollectionPair(
+        IReadOnlyCollection<string> english,
+        IReadOnlyCollection<string> arabic,
+        string fieldName)
+    {
+        if (english.Count != arabic.Count)
+        {
+            throw new CatalogDomainException(
+                $"Published products require matching English and Arabic {fieldName}.");
         }
     }
 

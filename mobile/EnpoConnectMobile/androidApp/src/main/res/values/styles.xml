@@ -6,4 +6,12 @@
         <item name="android:navigationBarColor">@color/enpo_splash_background</item>
         <item name="android:statusBarColor">@color/enpo_splash_background</item>
     </style>
+    <style name="Theme.EnpoConnect.Scanner" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">#F7F9F8</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">#F7F9F8</item>
+        <item name="android:statusBarColor">#F7F9F8</item>
+        <item name="android:colorAccent">#008B52</item>
+    </style>
 </resources>

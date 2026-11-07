@@ -103,6 +103,7 @@ dependencies {
     implementation("com.microsoft.signalr:signalr:7.0.0")
     testImplementation(kotlin("test-junit"))
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.gson)
 }
 
 android {

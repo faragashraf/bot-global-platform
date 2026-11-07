@@ -85,6 +85,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.SharingStarted
 import com.botglobal.nqrb.app.data.NqrbSessionAvailability
 import com.botglobal.nqrb.app.data.NqrbSessionAvailabilitySource
 import com.botglobal.nqrb.app.data.chatIdentityKey
@@ -210,6 +213,7 @@ class NqrbAppState(
     ),
     val contactBook: NqrbContactBookController = NqrbContactBookController(),
     val callActivity: CallActivityController = CallActivityController(UnavailableCallActivityGateway),
+    val homeCallActivity: NqrbHomeCallActivity = NqrbHomeCallActivity(),
     val chat: ChatController = ChatController(),
     val chatVoiceRecorder: ChatVoiceRecorder = UnavailableChatVoiceRecorder,
     val chatVoicePlayer: ChatVoicePlayer = UnavailableChatVoicePlayer,
@@ -227,6 +231,14 @@ class NqrbAppState(
     private val currentVersion: String = "0.0.0",
     private val platform: String = "android",
     private val callActionScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val onBeforeAccountTeardown: () -> Unit = {},
+    private val onAcceptIncomingCall: suspend (CallId, com.botglobal.mobile.platform.calling.CallOwner, () -> Boolean) -> Unit = { _, owner, current ->
+        if (permissions.state(PermissionKind.Microphone) == PermissionState.Granted && current()) calling.acceptIncoming(owner, current)
+    },
+    private val callAccountAuthorityEpoch: () -> String = { "" },
+    private val onRejectIncomingCall: suspend (CallId, com.botglobal.mobile.platform.calling.CallOwner, () -> Boolean) -> Unit = { _, owner, current ->
+        calling.rejectIncoming(owner, current)
+    },
 ) {
     val appVersion: String = currentVersion
 
@@ -234,8 +246,8 @@ class NqrbAppState(
     private var startupCompleted = false
     private val mutableStartupState = MutableStateFlow(NqrbStartupState.RestoringSession)
     val startupState = mutableStartupState.asStateFlow()
-    val microphoneExplanationVisible = MutableStateFlow(false)
-    val microphonePermissionBlocked = MutableStateFlow(false)
+    private val mutableCallReady = MutableStateFlow(false)
+    val callReady = mutableCallReady.asStateFlow()
     private val mutableShowCurrentCallRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val showCurrentCallRequests = mutableShowCurrentCallRequests.asSharedFlow()
     private val mutableAccountActionState = MutableStateFlow(NqrbAccountActionState.Idle)
@@ -248,8 +260,70 @@ class NqrbAppState(
     val requiredUpdateDestination = mutableRequiredUpdateDestination.asStateFlow()
     private val accountProfileLifecycleMutex = Mutex()
     private var accountProfileRequestGeneration = 0L
-    private var pendingMicrophoneAction = PendingMicrophoneAction.Outgoing
-    private var pendingOutgoingParticipant: CallableParticipant? = null
+    private data class CallPrincipal(val app: String, val membership: String, val subject: String)
+    private data class MicrophoneAttempt(
+        val nonce: Long,
+        val principal: CallPrincipal,
+        val accountEpoch: Long,
+        val hostEpoch: Long,
+        val durableEpoch: String,
+        val callId: CallId? = null,
+        val participant: CallableParticipant? = null,
+        val owner: com.botglobal.mobile.platform.calling.CallOwner? = null,
+        val requesting: Boolean = false,
+        val admitted: Boolean = false,
+    )
+    private data class MicrophoneUi(
+        val attempt: MicrophoneAttempt? = null,
+        val explanation: Boolean = false,
+        val blocked: Boolean = false,
+    )
+    private val microphoneUi = MutableStateFlow(MicrophoneUi())
+    private val microphoneSerial = MutableStateFlow(0L)
+    val microphoneAttemptNonce = microphoneUi.map { it.attempt?.nonce }.stateIn(callActionScope, SharingStarted.Eagerly, null)
+    val microphoneExplanationVisible = microphoneUi.map { it.explanation }.stateIn(callActionScope, SharingStarted.Eagerly, false)
+    val microphonePermissionBlocked = microphoneUi.map { it.blocked }.stateIn(callActionScope, SharingStarted.Eagerly, false)
+    private val microphonePermissionRequestMutex = Mutex()
+    private val callAccountEpoch = MutableStateFlow(0L)
+    private val callHostEpoch = MutableStateFlow(0L)
+    private val callHostResumed = MutableStateFlow(true)
+
+    private fun increment(counter: MutableStateFlow<Long>): Long {
+        while (true) { val old = counter.value; if (counter.compareAndSet(old, old + 1)) return old + 1 }
+    }
+
+    private fun callPrincipal(): CallPrincipal? =
+        (identity.state.value as? FederatedAuthenticationState.SignedIn)?.session?.identity?.let {
+            CallPrincipal(it.applicationKey, it.membershipId, it.subjectId)
+        }
+
+    private fun invalidateMicrophoneAttempt() {
+        microphoneUi.value = MicrophoneUi()
+    }
+
+    private fun changeMicrophoneAttempt(expected: MicrophoneAttempt, next: MicrophoneAttempt?,
+        explanation: Boolean = false, blocked: Boolean = false): Boolean {
+        while (true) {
+            val current = microphoneUi.value
+            if (current.attempt != expected) return false
+            if (microphoneUi.compareAndSet(current, MicrophoneUi(next, explanation, blocked))) return true
+        }
+    }
+
+    fun onCallHostPaused() { callHostResumed.value = false }
+    fun onCallHostResumed() { callHostResumed.value = true }
+    fun onCallHostStopped() {
+        callHostResumed.value = false
+        increment(callHostEpoch)
+        invalidateMicrophoneAttempt()
+    }
+
+    private fun beforeAccountTeardown() {
+        homeCallActivity.clear()
+        onBeforeAccountTeardown()
+        increment(callAccountEpoch)
+        invalidateMicrophoneAttempt()
+    }
     private var pendingInviteCode: String? = null
     private val submittedUsageCalls = mutableSetOf<String>()
     private val requestedCallContacts = mutableSetOf<String>()
@@ -288,8 +362,16 @@ class NqrbAppState(
     private var directChatEntryJob: Job? = null
     private var submittingDraft: ChatVoiceDraft? = null
     private var abandonedSubmission = false
-    private data class PlaybackIntent(val generation: Long = 0, val key: String? = null, val job: Job? = null)
+    private data class PlaybackIntent(
+        val generation: Long = 0,
+        val key: String? = null,
+        val job: Job? = null,
+        val owner: com.botglobal.mobile.platform.chat.ChatAccountScope? = null,
+        val identityKey: String? = null,
+        val queue: PlaybackQueue? = null,
+    )
     private data class QueuedChatVoice(val message: ChatMessage, val title: String)
+    private data class PlaybackQueue(val items: List<QueuedChatVoice>, val index: Int, val localKey: String)
     private val chatPlaybackIntent = MutableStateFlow(PlaybackIntent())
     private val chatPlaybackSuspended = MutableStateFlow(false)
     private val mutableChatVoicePlayback = MutableStateFlow<NqrbChatVoicePlaybackState?>(null)
@@ -450,8 +532,12 @@ class NqrbAppState(
     }
 
     private fun launchChatPlayback(key: String, conversationId: String, play: suspend (Long) -> Unit) {
-        if (chatPlaybackSuspended.value || calling.state.value.state in OngoingCallStates) return
+        if (chatPlaybackSuspended.value || calling.state.value.state in OngoingCallStates ||
+            mutableAccountActionState.value != NqrbAccountActionState.Idle ||
+            sessionAvailability?.let { it.availability.value != appliedAvailability } == true) return
         val binding = chat.state.value.accountGeneration
+        val owner = chat.state.value.account ?: return
+        val identityKey = currentChatMediaIdentityKey()
         while (true) {
             val previous = chatPlaybackIntent.value
             if (previous.job?.isCompleted == false && previous.key == key) return
@@ -460,7 +546,7 @@ class NqrbAppState(
                 if (intent == chatPlaybackIntent.value.generation && binding == chat.state.value.accountGeneration &&
                     !chatPlaybackSuspended.value && calling.state.value.state !in OngoingCallStates) play(intent)
             }
-            if (chatPlaybackIntent.compareAndSet(previous, PlaybackIntent(intent, key, job))) {
+            if (chatPlaybackIntent.compareAndSet(previous, PlaybackIntent(intent, key, job, owner, identityKey))) {
                 previous.job?.cancel(); job.start(); return
             }
             job.cancel()
@@ -471,12 +557,60 @@ class NqrbAppState(
         sessionAvailability?.availability?.value is NqrbSessionAvailability.CachedLocal ||
         sessionAvailability?.availability?.value is NqrbSessionAvailability.Online
 
+    private fun NqrbSessionAvailability.mediaIdentityKey(): String? = when (this) {
+        is NqrbSessionAvailability.Online -> session.chatIdentityKey()
+        is NqrbSessionAvailability.CachedLocal -> session.chatIdentityKey()
+        NqrbSessionAvailability.Unavailable -> null
+    }
+
+    private fun currentChatMediaIdentityKey(): String? = sessionAvailability?.availability?.value?.mediaIdentityKey()
+        ?: if (sessionAvailability == null) (identity.state.value as? FederatedAuthenticationState.SignedIn)?.session?.chatIdentityKey() else null
+
+    /** Only the local player survives renewal. Every old request/queue job is cancelled. */
+    private fun retainChatPlaybackForRebind(value: NqrbSessionAvailability): PlaybackIntent? {
+        while (true) {
+            val previous = chatPlaybackIntent.value
+            val player = chatVoicePlayer.state.value
+            if (previous.owner == null || previous.identityKey == null || previous.identityKey != value.mediaIdentityKey() ||
+                player.key != (previous.queue?.localKey ?: previous.key) ||
+                player.phase !in setOf(ChatPlaybackPhase.Playing, ChatPlaybackPhase.Paused, ChatPlaybackPhase.Completed) ||
+                chatPlaybackSuspended.value || calling.state.value.state in OngoingCallStates ||
+                mutableAccountActionState.value != NqrbAccountActionState.Idle) return null
+            val retained = previous.copy(generation = previous.generation + 1, job = null)
+            if (chatPlaybackIntent.compareAndSet(previous, retained)) {
+                previous.job?.cancel()
+                return retained
+            }
+        }
+    }
+
+    private fun restoreChatPlaybackAfterRebind(retained: PlaybackIntent) {
+        val owner = retained.owner ?: return
+        if (chatPlaybackIntent.value != retained) return // Stop/logout/new playback won during bind.
+        if (chat.state.value.account != owner || retained.identityKey != currentChatMediaIdentityKey()) {
+            stopChatPlayback()
+            return
+        }
+        val queue = retained.queue ?: return // A draft preview has no queue to advance.
+        val binding = chat.state.value.accountGeneration
+        val job = callActionScope.launch(start = CoroutineStart.LAZY) {
+            if (awaitChatVoiceCompletion(retained.generation, queue.localKey)) {
+                playChatVoiceQueue(owner, binding, retained.generation, queue.items, queue.index + 1)
+            }
+        }
+        if (chatPlaybackIntent.compareAndSet(retained, retained.copy(job = job))) job.start() else job.cancel()
+    }
+
     private suspend fun applyChatAvailability(value: NqrbSessionAvailability) = chatBindingMutex.withLock {
         if (sessionAvailability?.availability?.value != value || appliedAvailability == value) return@withLock
-        val selected = chat.state.value.selectedConversationId
-        val previousAccount = chat.state.value.account
         val recordingBeforeRebind = chatRecordingIntent.value.takeIf { it.binding != null }
-        stopChatPlayback()
+        if (recordingBeforeRebind != null && appliedAvailability?.mediaIdentityKey() != value.mediaIdentityKey()) {
+            interruptChatRecording(NqrbChatRecordingState.Idle)
+        }
+        val selected = chat.state.value.selectedConversationId ?: recordingBeforeRebind?.binding?.conversationId
+        val retainedPlayback = retainChatPlaybackForRebind(value)
+        val previousAccount = chat.state.value.account ?: recordingBeforeRebind?.binding?.account ?: retainedPlayback?.owner
+        if (retainedPlayback == null) stopChatPlayback()
         chatActivityPublisher.releaseAndAwait()
         mutableChatLocalOnly.value = value is NqrbSessionAvailability.CachedLocal
         when (value) {
@@ -504,6 +638,7 @@ class NqrbAppState(
             interruptChatRecording(NqrbChatRecordingState.Idle)
         }
         appliedAvailability = value
+        if (retainedPlayback != null) restoreChatPlaybackAfterRebind(retainedPlayback)
     }
 
     private suspend fun renewChatAuthority(force: Boolean = false): Boolean {
@@ -517,13 +652,38 @@ class NqrbAppState(
     }
 
     init {
+        callActionScope.launch {
+            var previous = callPrincipal()
+            homeCallActivity.changeOwner((identity.state.value as? FederatedAuthenticationState.SignedIn)?.session?.homeOwner())
+            identity.state.collect {
+                val current = callPrincipal()
+                if (current != previous) {
+                    homeCallActivity.changeOwner((identity.state.value as? FederatedAuthenticationState.SignedIn)?.session?.homeOwner())
+                    if (current == null) mutableCallReady.value = false
+                    increment(callAccountEpoch)
+                    invalidateMicrophoneAttempt()
+                }
+                previous = current
+            }
+        }
         sessionAvailability?.let { source -> callActionScope.launch {
             source.availability.collectLatest { value ->
+                when (value) {
+                    is NqrbSessionAvailability.Online -> homeCallActivity.changeOwner(value.session.homeOwner())
+                    is NqrbSessionAvailability.CachedLocal -> {
+                        homeCallActivity.changeOwner(value.session.homeOwner())
+                        homeCallActivity.setOffline(value.session.homeOwner())
+                    }
+                    else -> homeCallActivity.clear()
+                }
                 applyChatAvailability(value)
                 if (value is NqrbSessionAvailability.Online && source.availability.value == value) {
                     runCatching { calling.connectSignaling() }
                     runCatching { chat.resumeOnline() }
-                } else if (value is NqrbSessionAvailability.Unavailable) {
+                } else if (value is NqrbSessionAvailability.Unavailable &&
+                    (platform != "android" || callAccountAuthorityEpoch().isEmpty())) {
+                    // Initial Unavailable/Restoring is not Android account revocation. A persisted
+                    // incoming capability may already have restored its call before UI identity.
                     calling.clearForAccountChange()
                     runCatching { calling.disconnectSignaling() }
                 }
@@ -544,7 +704,15 @@ class NqrbAppState(
             mutableChatRecordingState.value = if (draft == null) NqrbChatRecordingState.AudioInterrupted else NqrbChatRecordingState.AutoStoppedPreview
         }
         callActionScope.launch {
+            var previousHomeCall: Pair<String?, CallState>? = null
             calling.state.collect { snapshot ->
+                val homeCall = snapshot.callId?.value to snapshot.state
+                if (homeCall != previousHomeCall && snapshot.state in setOf(CallState.Rejected, CallState.Cancelled, CallState.Missed, CallState.Expired, CallState.Ended, CallState.Failed) && navigation.current == NqrbDestination.Home) refreshHomeCallActivity()
+                previousHomeCall = homeCall
+                val attempt = microphoneUi.value.attempt
+                if (attempt != null && !microphoneTargetCurrent(attempt)) {
+                    changeMicrophoneAttempt(attempt, null)
+                }
                 if (snapshot.state in OngoingCallStates) {
                     invalidateChatPlayback()
                     interruptChatRecording(NqrbChatRecordingState.CallInterrupted)
@@ -586,6 +754,7 @@ class NqrbAppState(
             invalidateAccountProfileRequests(hideProfile = true)
             identity.restore()
             val authenticated = identity.state.value as? FederatedAuthenticationState.SignedIn
+            mutableCallReady.value = authenticated != null
             navigation.reset(
                 if (authenticated != null) {
                     runCatching { push.activate() }
@@ -594,6 +763,7 @@ class NqrbAppState(
                     contactBook.load(authenticated.session)
                     queueIncomingContactLookup(calling.state.value)
                     refreshCallingDirectory()
+                    refreshHomeCallActivity()
                     callActivity.flushPending(authenticated.session.identity.membershipId)
                     if (processPendingInvite(authenticated.session)) {
                         NqrbDestination.People
@@ -614,11 +784,13 @@ class NqrbAppState(
     }
 
     suspend fun signInWithGoogle() {
+        homeCallActivity.clear()
         invalidateDirectChatEntry()
         invalidateAccountProfileRequests(hideProfile = true)
         identity.signIn(FederatedIdentityProvider.Google)
         val authenticated = identity.state.value as? FederatedAuthenticationState.SignedIn
         if (authenticated != null) {
+            mutableCallReady.value = true
             invalidateAccountProfileRequests(hideProfile = true)
             runCatching { push.activate() }
             runCatching { calling.connectSignaling() }
@@ -626,6 +798,7 @@ class NqrbAppState(
             contactBook.load(authenticated.session)
             queueIncomingContactLookup(calling.state.value)
             refreshCallingDirectory()
+            refreshHomeCallActivity()
             callActivity.flushPending(authenticated.session.identity.membershipId)
             navigation.reset(
                 if (processPendingInvite(authenticated.session)) {
@@ -643,9 +816,11 @@ class NqrbAppState(
                 NqrbAccountActionState.Deleting,
             )
         ) return
+        invalidateMicrophoneAttempt()
         invalidateDirectChatEntry()
         val profileInvalidation = invalidateAccountProfileRequests(hideProfile = false)
         mutableAccountActionState.value = NqrbAccountActionState.SigningOut
+        stopChatPlayback()
         interruptChatRecording(NqrbChatRecordingState.Idle)
         val unpair = try {
             if (sessionAvailability?.availability?.value is NqrbSessionAvailability.CachedLocal)
@@ -661,6 +836,7 @@ class NqrbAppState(
             mutableAccountActionState.value = NqrbAccountActionState.SignOutFailed
             return
         }
+        beforeAccountTeardown()
         stopForegroundChatRefresh()
         runChatLifecycleCleanup { calling.disconnectSignaling() }
         invalidateChatPlayback()
@@ -697,8 +873,10 @@ class NqrbAppState(
                 NqrbAccountActionState.Deleting,
             )
         ) return
+        invalidateMicrophoneAttempt()
         val profileInvalidation = invalidateAccountProfileRequests(hideProfile = false)
         mutableAccountActionState.value = NqrbAccountActionState.Deleting
+        stopChatPlayback()
         interruptChatRecording(NqrbChatRecordingState.Idle)
         val outcome = try {
             accountDeletion.deleteCurrentAccount()
@@ -733,6 +911,7 @@ class NqrbAppState(
     }
 
     private suspend fun completeLocalAccountDeletion() {
+        beforeAccountTeardown()
         invalidateDirectChatEntry()
         val unsentPreview = mutableChatVoiceDraft.value
         invalidateChatPlayback()
@@ -1208,7 +1387,12 @@ class NqrbAppState(
         callActionScope.launch { if (chatPlaybackIntent.value.generation == intent) chatVoicePlayer.stop() }
     }
     fun toggleCurrentChatVoicePlayback() {
+        val intent = chatPlaybackIntent.value
         callActionScope.launch {
+            if (intent.generation != chatPlaybackIntent.value.generation || intent.owner == null ||
+                intent.owner != chat.state.value.account || intent.identityKey != currentChatMediaIdentityKey() ||
+                chatPlaybackSuspended.value || calling.state.value.state in OngoingCallStates ||
+                mutableAccountActionState.value != NqrbAccountActionState.Idle) return@launch
             when (chatVoicePlayer.state.value.phase) {
                 ChatPlaybackPhase.Playing -> chatVoicePlayer.pause()
                 ChatPlaybackPhase.Paused -> chatVoicePlayer.resume()
@@ -1279,13 +1463,7 @@ class NqrbAppState(
         val binding = chat.state.value.accountGeneration
         val active = chatPlaybackIntent.value
         if (active.key == transferId && active.job?.isCompleted == false) {
-            callActionScope.launch {
-                when (chatVoicePlayer.state.value.phase) {
-                    ChatPlaybackPhase.Playing -> chatVoicePlayer.pause()
-                    ChatPlaybackPhase.Paused -> chatVoicePlayer.resume()
-                    else -> Unit
-                }
-            }
+            toggleCurrentChatVoicePlayback()
             return
         }
         val queue = chatVoiceQueueFrom(message)
@@ -1307,13 +1485,19 @@ class NqrbAppState(
     }
 
     private suspend fun playChatVoiceQueue(scope: com.botglobal.mobile.platform.chat.ChatAccountScope, binding: Long,
-        intent: Long, queue: List<QueuedChatVoice>) {
-        var index = 0
+        intent: Long, queue: List<QueuedChatVoice>, startIndex: Int = 0) {
+        var index = startIndex
         while (index < queue.size && intent == chatPlaybackIntent.value.generation &&
-            binding == chat.state.value.accountGeneration && chat.state.value.account == scope &&
+            chatPlaybackBindingIsCurrent(scope, binding) &&
             !chatPlaybackSuspended.value && calling.state.value.state !in OngoingCallStates) {
             val item = queue[index]
             val key = resolveChatVoiceKey(scope, binding, intent, item.message) ?: return
+            while (true) {
+                val previous = chatPlaybackIntent.value
+                if (previous.generation != intent) return
+                if (chatPlaybackIntent.compareAndSet(previous, previous.copy(
+                    key = item.message.voiceTransferId, queue = PlaybackQueue(queue, index, key)))) break
+            }
             mutableChatVoicePlayback.value = NqrbChatVoicePlaybackState(
                 conversationId = item.message.conversationId,
                 title = item.title,
@@ -1326,17 +1510,22 @@ class NqrbAppState(
                 mutableChatRecordingState.value = NqrbChatRecordingState.PlaybackUnavailable
                 return
             }
-            val terminal = chatVoicePlayer.state.first {
-                intent != chatPlaybackIntent.value.generation || it.key == key && it.phase in setOf(ChatPlaybackPhase.Completed, ChatPlaybackPhase.Failed)
-            }
-            if (intent != chatPlaybackIntent.value.generation || terminal.phase != ChatPlaybackPhase.Completed) return
+            if (!awaitChatVoiceCompletion(intent, key)) return
             index += 1
         }
         if (intent == chatPlaybackIntent.value.generation) mutableChatVoicePlayback.value = null
     }
 
+    private suspend fun awaitChatVoiceCompletion(intent: Long, key: String): Boolean {
+        val terminal = chatVoicePlayer.state.first {
+            intent != chatPlaybackIntent.value.generation || it.key == key && it.phase in setOf(ChatPlaybackPhase.Completed, ChatPlaybackPhase.Failed)
+        }
+        return intent == chatPlaybackIntent.value.generation && terminal.phase == ChatPlaybackPhase.Completed
+    }
+
     private suspend fun resolveChatVoiceKey(scope: com.botglobal.mobile.platform.chat.ChatAccountScope, binding: Long,
         intent: Long, message: ChatMessage): String? {
+        if (!chatPlaybackBindingIsCurrent(scope, binding)) return null
         val transferId = message.voiceTransferId ?: return null
         val existing = chat.state.value.localVoiceKeys[transferId]
         if (existing == null) chatVoicePlayer.stop()
@@ -1344,10 +1533,14 @@ class NqrbAppState(
             catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { null }
         return key?.takeIf {
-            intent == chatPlaybackIntent.value.generation && binding == chat.state.value.accountGeneration &&
-                chat.state.value.account == scope && !chatPlaybackSuspended.value && calling.state.value.state !in OngoingCallStates
+            intent == chatPlaybackIntent.value.generation && chatPlaybackBindingIsCurrent(scope, binding) &&
+                !chatPlaybackSuspended.value && calling.state.value.state !in OngoingCallStates
         }
     }
+
+    private fun chatPlaybackBindingIsCurrent(scope: com.botglobal.mobile.platform.chat.ChatAccountScope, binding: Long): Boolean =
+        binding == chat.state.value.accountGeneration && chat.state.value.account == scope &&
+            (sessionAvailability == null || sessionAvailability.availability.value == appliedAvailability)
 
     fun dismissChatVoiceState() {
         if (chatRecordingIntent.value.phase == ChatRecordingIntentPhase.Starting) {
@@ -1366,7 +1559,7 @@ class NqrbAppState(
         if (identity.state.value !is FederatedAuthenticationState.SignedIn) return false
         invalidateDirectChatEntry()
         navigation.selectTopLevel(destination)
-        if (destination == NqrbDestination.Home) refreshCallingDirectory()
+        if (destination == NqrbDestination.Home) { refreshCallingDirectory(); refreshHomeCallActivity() }
         if (destination == NqrbDestination.People) {
             refreshContactBook()
             refreshCallingDirectory()
@@ -1553,6 +1746,7 @@ class NqrbAppState(
     }
 
     fun onForeground() {
+        onCallHostResumed()
         chatPlaybackSuspended.value = false
         foreground = true
         when (navigation.current) {
@@ -1584,7 +1778,8 @@ class NqrbAppState(
         }
     }
 
-    fun onBackground() {
+    fun onBackground(preserveMicrophoneAttempt: Boolean = false) {
+        if (!preserveMicrophoneAttempt) onCallHostStopped()
         chatPlaybackSuspended.value = true
         val playbackIntent = invalidateChatPlayback()
         interruptChatRecording(NqrbChatRecordingState.BackgroundInterrupted)
@@ -1653,6 +1848,7 @@ class NqrbAppState(
         val session = signedInSessionForAction(signedIn.session) ?: return
         when (navigation.current) {
             NqrbDestination.Home, NqrbDestination.People -> {
+                if (navigation.current == NqrbDestination.Home) refreshHomeCallActivity()
                 contactBook.load(session)
                 contactBook.loadBlockedAccounts(session)
                 refreshCallingDirectory()
@@ -1663,6 +1859,27 @@ class NqrbAppState(
             }
             NqrbDestination.Profile -> loadAccountProfileForCurrentSession()
             else -> Unit
+        }
+    }
+
+    fun refreshHomeCallActivity() {
+        if (!homeCallActivity.available) return
+        val signedIn = identity.state.value as? FederatedAuthenticationState.SignedIn ?: run { homeCallActivity.clear(); return }
+        val owner = signedIn.session.homeOwner()
+        val epoch = callAccountEpoch.value
+        homeCallActivity.changeOwner(owner)
+        if (sessionAvailability != null && sessionAvailability.availability.value !is NqrbSessionAvailability.Online) {
+            homeCallActivity.setOffline(owner)
+            return
+        }
+        callActionScope.launch {
+            val session = signedInSessionForAction(signedIn.session) ?: return@launch
+            if (epoch != callAccountEpoch.value || session.homeOwner() != owner) return@launch
+            homeCallActivity.refresh(owner) {
+                epoch == callAccountEpoch.value &&
+                    (identity.state.value as? FederatedAuthenticationState.SignedIn)?.session?.homeOwner() == owner &&
+                    (sessionAvailability == null || (sessionAvailability.availability.value as? NqrbSessionAvailability.Online)?.session?.homeOwner() == owner)
+            }
         }
     }
 
@@ -1914,51 +2131,114 @@ class NqrbAppState(
             ?: return
         if (participant.membershipId == signedIn.session.identity.membershipId) return
         if (contactBook.state.value.blockedAccounts.any { it.membershipId == participant.membershipId }) return
-        pendingOutgoingParticipant = participant
-        callActionScope.launch { requestOutgoingCallInternal(participant) }
-    }
-
-    private suspend fun requestOutgoingCallInternal(participant: CallableParticipant) {
-        pendingMicrophoneAction = PendingMicrophoneAction.Outgoing
-        microphonePermissionBlocked.value = false
-        when (permissions.state(PermissionKind.Microphone)) {
-            PermissionState.Granted -> startSelectedCall(participant)
-            PermissionState.Unknown, PermissionState.Denied -> microphoneExplanationVisible.value = true
-            PermissionState.PermanentlyDenied, PermissionState.Unavailable -> microphonePermissionBlocked.value = true
-        }
+        beginMicrophoneAttempt(participant = participant)
     }
 
     fun requestAcceptIncomingCall() {
-        callActionScope.launch { requestAcceptIncomingCallInternal() }
+        calling.state.value.callId?.let(::requestAcceptIncomingCall)
+    }
+
+    fun requestAcceptIncomingCall(callId: CallId) { beginMicrophoneAttempt(callId = callId) }
+
+    fun requestAcceptIncomingCall(callId: CallId, owner: com.botglobal.mobile.platform.calling.CallOwner): Boolean =
+        beginMicrophoneAttempt(callId = callId, expectedOwner = owner)
+
+    fun showIncomingCall(callId: CallId, owner: com.botglobal.mobile.platform.calling.CallOwner) {
+        callActionScope.launch {
+            if (calling.incomingOwner(callId) == owner && calling.state.value.callId == callId)
+                mutableShowCurrentCallRequests.tryEmit(Unit)
+        }
+    }
+
+    /** View-only handoff; never consumes a capability or creates an Answer intent. */
+    fun showCurrentCall(callId: CallId) {
+        if (calling.state.value.callId == callId && calling.state.value.state in OngoingCallStates)
+            mutableShowCurrentCallRequests.tryEmit(Unit)
     }
 
     fun confirmIncomingCallPresented(callId: CallId) {
         callActionScope.launch { calling.confirmIncomingPresented(callId) }
     }
 
-    private suspend fun requestAcceptIncomingCallInternal() {
-        pendingMicrophoneAction = PendingMicrophoneAction.Incoming
-        pendingOutgoingParticipant = null
-        microphonePermissionBlocked.value = false
-        when (permissions.state(PermissionKind.Microphone)) {
-            PermissionState.Granted -> calling.acceptIncoming()
-            PermissionState.Unknown, PermissionState.Denied -> microphoneExplanationVisible.value = true
-            PermissionState.PermanentlyDenied, PermissionState.Unavailable -> microphonePermissionBlocked.value = true
+    private fun beginMicrophoneAttempt(callId: CallId? = null, participant: CallableParticipant? = null,
+        expectedOwner: com.botglobal.mobile.platform.calling.CallOwner? = null): Boolean {
+        val principal = callPrincipal() ?: return false
+        if (mutableAccountActionState.value in setOf(NqrbAccountActionState.SigningOut, NqrbAccountActionState.Deleting)) return false
+        val attempt = MicrophoneAttempt(increment(microphoneSerial), principal, callAccountEpoch.value, callHostEpoch.value,
+            callAccountAuthorityEpoch(), callId, participant)
+        microphoneUi.value = MicrophoneUi(attempt)
+        callActionScope.launch {
+            val bound = if (callId != null) {
+                val owner = calling.incomingOwner(callId) ?: return@launch
+                if (expectedOwner != null && owner != expectedOwner) return@launch
+                val next = attempt.copy(owner = owner)
+                if (!changeMicrophoneAttempt(attempt, next)) return@launch
+                next
+            } else attempt
+            if (!microphoneCurrent(bound)) return@launch
+            if (bound.callId != null) mutableShowCurrentCallRequests.tryEmit(Unit)
+            val permission = permissions.state(PermissionKind.Microphone)
+            if (!microphoneCurrent(bound)) return@launch
+            when (permission) {
+                PermissionState.Granted -> dispatchMicrophoneAttempt(bound)
+                PermissionState.Unknown, PermissionState.Denied -> changeMicrophoneAttempt(bound, bound, explanation = true)
+                PermissionState.PermanentlyDenied, PermissionState.Unavailable -> changeMicrophoneAttempt(bound, bound, blocked = true)
+            }
         }
+        return true
     }
 
-    fun continueAfterMicrophoneExplanation() {
+    private fun microphoneTargetCurrent(attempt: MicrophoneAttempt): Boolean =
+        if (attempt.callId == null) calling.state.value.state !in OngoingCallStates else
+        calling.state.value.let { it.callId == attempt.callId && it.direction == CallDirection.Incoming &&
+            (it.state == CallState.Ringing || (attempt.admitted && it.state in setOf(CallState.Answering, CallState.Connecting, CallState.Active))) }
+
+    fun microphoneExplanationTargets(callId: CallId): Boolean = microphoneUi.value.let {
+        it.explanation && it.attempt?.callId == callId && it.attempt.owner != null
+    }
+
+    private fun microphoneCurrent(attempt: MicrophoneAttempt): Boolean =
+        microphoneUi.value.attempt == attempt && callPrincipal() == attempt.principal &&
+            callAccountAuthorityEpoch() == attempt.durableEpoch &&
+            callAccountEpoch.value == attempt.accountEpoch && callHostEpoch.value == attempt.hostEpoch &&
+            mutableAccountActionState.value !in setOf(NqrbAccountActionState.SigningOut, NqrbAccountActionState.Deleting) &&
+            microphoneTargetCurrent(attempt)
+
+    private suspend fun dispatchMicrophoneAttempt(attempt: MicrophoneAttempt, allowPermissionResume: Boolean = false) {
+        if (!microphoneCurrent(attempt)) return
+        if (!callHostResumed.value && !allowPermissionResume) return
+        // Only this explicit OS result may wait for its original host to resume.
+        kotlinx.coroutines.flow.combine(callHostResumed, microphoneUi) { resumed, current ->
+            resumed || current.attempt != attempt
+        }.first { it }
+        fun permitted() = microphoneCurrent(attempt) && callHostResumed.value
+        if (permissions.state(PermissionKind.Microphone) != PermissionState.Granted) return
+        if (!permitted()) return
+        if (attempt.callId != null && attempt.owner != null) {
+            if (calling.incomingOwner(attempt.callId) != attempt.owner || !permitted()) return
+            val admitted = attempt.copy(admitted = true)
+            if (!changeMicrophoneAttempt(attempt, admitted)) return
+            try { onAcceptIncomingCall(attempt.callId, attempt.owner) { microphoneCurrent(admitted) && callHostResumed.value } }
+            finally { changeMicrophoneAttempt(admitted, null) }
+        } else attempt.participant?.let { if (permitted()) startSelectedCall(it) }
+        changeMicrophoneAttempt(attempt, null)
+    }
+
+    fun continueAfterMicrophoneExplanation() = continueAfterMicrophoneExplanation(microphoneUi.value.attempt?.nonce)
+
+    fun continueAfterMicrophoneExplanation(nonce: Long?) {
+        val shown = microphoneUi.value.attempt?.takeIf { it.nonce == nonce && !it.requesting } ?: return
+        val requesting = shown.copy(requesting = true)
+        if (!changeMicrophoneAttempt(shown, requesting)) return
         callActionScope.launch {
-            microphoneExplanationVisible.value = false
-            if (permissions.requestAfterExplanation(PermissionKind.Microphone) == PermissionState.Granted) {
-                when (pendingMicrophoneAction) {
-                    PendingMicrophoneAction.Outgoing -> pendingOutgoingParticipant?.let {
-                        startSelectedCall(it)
-                    }
-                    PendingMicrophoneAction.Incoming -> calling.acceptIncoming()
-                }
-            } else {
-                microphonePermissionBlocked.value = true
+            if (!microphoneCurrent(requesting)) return@launch
+            val result = microphonePermissionRequestMutex.withLock {
+                if (!microphoneCurrent(requesting)) return@launch
+                permissions.requestAfterExplanation(PermissionKind.Microphone)
+            }
+            if (microphoneCurrent(requesting)) {
+                if (result == PermissionState.Granted) dispatchMicrophoneAttempt(requesting, allowPermissionResume = true)
+                else changeMicrophoneAttempt(requesting, null, blocked = true)
             }
             requestPendingReviewIfReady()
         }
@@ -1973,20 +2253,36 @@ class NqrbAppState(
     }
 
     fun endCall(reason: CallTerminationReason = CallTerminationReason.Local) {
+        invalidateMicrophoneAttempt()
         callActionScope.launch { calling.end(reason) }
     }
 
     fun rejectIncomingCall() {
-        callActionScope.launch { calling.rejectIncoming() }
+        calling.state.value.callId?.let(::rejectIncomingCall)
+    }
+
+    fun rejectIncomingCall(callId: CallId) {
+        val principal = callPrincipal() ?: return
+        val epoch = callAccountEpoch.value
+        val durable = callAccountAuthorityEpoch()
+        microphoneUi.value.attempt?.takeIf { it.callId == callId }?.let { changeMicrophoneAttempt(it, null) }
+        fun current() = callPrincipal() == principal && callAccountEpoch.value == epoch && callAccountAuthorityEpoch() == durable &&
+            mutableAccountActionState.value !in setOf(NqrbAccountActionState.SigningOut, NqrbAccountActionState.Deleting)
+        callActionScope.launch {
+            val owner = calling.incomingOwner(callId) ?: return@launch
+            if (current()) onRejectIncomingCall(callId, owner, ::current)
+        }
     }
 
     fun dismissCallStatus() {
         callActionScope.launch { calling.dismissTerminal() }
     }
 
-    fun cancelMicrophoneExplanation() {
-        microphoneExplanationVisible.value = false
-        pendingOutgoingParticipant = null
+    fun cancelMicrophoneExplanation() = cancelMicrophoneExplanation(microphoneUi.value.attempt?.nonce)
+
+    fun cancelMicrophoneExplanation(nonce: Long?) {
+        val shown = microphoneUi.value.attempt?.takeIf { it.nonce == nonce } ?: return
+        if (!changeMicrophoneAttempt(shown, null)) return
         callActionScope.launch { requestPendingReviewIfReady() }
     }
 
@@ -2023,15 +2319,14 @@ class NqrbAppState(
         foreground &&
             startupState.value == NqrbStartupState.Ready &&
             identity.state.value is FederatedAuthenticationState.SignedIn &&
-            !microphoneExplanationVisible.value &&
-            !microphonePermissionBlocked.value &&
+            !microphoneUi.value.explanation &&
+            !microphoneUi.value.blocked &&
             mutableAccountActionState.value == NqrbAccountActionState.Idle &&
             mutableAccountProfileState.value != NqrbAccountProfileState.Loading &&
             reviewWorkflowBlockers.value.isEmpty() &&
             calling.state.value.state in ReviewReadyCallStates
 
     private suspend fun startSelectedCall(participant: CallableParticipant) {
-        pendingOutgoingParticipant = null
         calling.start(
             OutgoingCallRequest(
                 applicationContext = "nqrb",
@@ -2099,7 +2394,6 @@ class NqrbAppState(
         }
     }
 
-    private enum class PendingMicrophoneAction { Outgoing, Incoming }
 }
 
 private data class AccountProfileRequest(

@@ -2,11 +2,68 @@ package com.botglobal.nqrb.app.ui
 
 import com.botglobal.nqrb.app.config.NqrbPublicSite
 import com.botglobal.nqrb.app.data.NqrbContactInvite
+import com.botglobal.mobile.platform.preferences.InMemoryPreferenceStore
+import com.botglobal.nqrb.app.state.NqrbRingtone
+import com.botglobal.nqrb.app.state.NqrbRingtoneSettings
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class NqrbStringsTests {
+    @Test
+    fun approvedHomeTitleAndActivityNavigationHaveDistinctLocalizedLabels() {
+        assertEquals("قريبين منك", nqrbStrings("ar").recentContact)
+        assertEquals("Close to you", nqrbStrings("en").recentContact)
+        assertEquals("All chats", nqrbStrings("en").homeAllChats)
+        assertEquals("كل المحادثات", nqrbStrings("ar").homeAllChats)
+        listOf("ar", "en").forEach { locale ->
+            val strings = nqrbStrings(locale)
+            val captions = listOf(strings.homeAll, nqrbChatStrings(locale).chats, strings.homeCalls, strings.homeAllChats)
+            assertEquals(captions.size, captions.toSet().size)
+            assertTrue(captions.all { it.isNotBlank() })
+        }
+    }
+
+    @Test
+    fun unavailableRingtoneHostCannotChangeOrPersistAChoice() {
+        val store = InMemoryPreferenceStore()
+        val settings = NqrbRingtoneSettings(store)
+        settings.select(NqrbRingtone.Gentle)
+        val selector = supportedRingtoneSelector(null, settings::select)
+        assertEquals(null, selector)
+        selector?.invoke(NqrbRingtone.Classic)
+        assertEquals(NqrbRingtone.Gentle, settings.selection.value)
+        assertEquals(NqrbRingtone.Gentle, NqrbRingtoneSettings(store).selection.value)
+        assertTrue(nqrbStrings("en").ringtoneControlsUnavailable.contains("choices do not apply"))
+        assertTrue(nqrbStrings("ar").ringtoneControlsUnavailable.contains("لا تُطبَّق"))
+    }
+
+    @Test
+    fun supportedRingtoneHostRetainsSelectionPersistenceAndPreview() {
+        val store = InMemoryPreferenceStore()
+        val settings = NqrbRingtoneSettings(store)
+        val previews = mutableListOf<NqrbRingtone>()
+        val preview: (NqrbRingtone) -> Unit = { previews += it }
+        val selector = supportedRingtoneSelector(preview, settings::select)
+        requireNotNull(selector)(NqrbRingtone.Classic)
+        preview(settings.selection.value)
+        assertEquals(NqrbRingtone.Classic, settings.selection.value)
+        assertEquals(NqrbRingtone.Classic, NqrbRingtoneSettings(store).selection.value)
+        assertEquals(listOf(NqrbRingtone.Classic), previews)
+    }
+
+    @Test
+    fun recentContactAndUnsupportedControlsHaveHonestLocalizedCopy() {
+        listOf("ar", "en").forEach { language ->
+            val strings = nqrbStrings(language)
+            listOf(strings.recentContact, strings.homeSearch, strings.homeAll, strings.noKnownActivity,
+                strings.olderCallsInHistory, strings.homeCallsError, strings.homeCallsOffline,
+                strings.ringtoneControlsUnavailable, strings.notificationStatusUnknown).forEach { assertTrue(it.isNotBlank()) }
+        }
+        assertTrue(nqrbStrings("en").noKnownActivity.contains("known"))
+        assertTrue(nqrbStrings("en").olderCallsInHistory.contains("history"))
+    }
+
     @Test
     fun englishAndArabicExposeApprovedIdentityAndNewFlows() {
         val arabic = nqrbStrings("ar")

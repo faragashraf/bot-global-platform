@@ -19,6 +19,7 @@ using BotGlobal.Contracts.Calling;
 using BotGlobal.Pairing.Application.Calling;
 using BotGlobal.Pairing.Application.Profiles;
 using BotGlobal.Persistence;
+using BotGlobal.Pairing.Application.Voip;
 
 namespace BotGlobal.Pairing;
 
@@ -32,6 +33,7 @@ public static class PairingModule
     public const string MachineStatusRateLimitPolicy = "pairing-machine-status";
     public const string MobileClaimRateLimitPolicy = "pairing-mobile-claim";
     public const string MobileEnrollmentRateLimitPolicy = "pairing-mobile-enrollment";
+    public const string NqrbVoipRateLimitPolicy = "nqrb-voip-registration";
     public const string MachineProfilePublishRateLimitPolicy = "profile-machine-publish";
     public const string MobileProfileReadRateLimitPolicy = "profile-mobile-read";
 
@@ -60,6 +62,11 @@ public static class PairingModule
                     MigrationsHistoryTableName));
 
         services.TryAddSingleton(TimeProvider.System);
+        services.Configure<NqrbVoipRegistrationOptions>(configuration.GetSection(NqrbVoipRegistrationOptions.SectionName));
+        services.AddScoped<NqrbVoipRegistrationService>();
+        services.AddScoped<INqrbVoipRegistrations>(p => p.GetRequiredService<NqrbVoipRegistrationService>());
+        services.AddScoped<INqrbVoipOffers>(p => p.GetRequiredService<NqrbVoipRegistrationService>());
+        services.AddScoped<IApplicationAccountDeletionHandler, NqrbVoipAccountDeletionHandler>();
         services.TryAddScoped<
             IApplicationMembershipActivityReader,
             UnavailableApplicationMembershipActivityReader>();
@@ -98,12 +105,27 @@ public static class PairingModule
         services.AddScoped<
             IMobilePushDestinationResolver,
             MobilePushDestinationResolver>();
-        services.AddScoped<ICallingReachabilityResolver, PairingCallingReachabilityResolver>();
+        services.AddScoped<PairingCallingReachabilityResolver>();
+        services.AddScoped<ICallingReachabilityResolver, NqrbVoipCallingReachabilityResolver>();
+        services.TryAddSingleton<INqrbVoipEnrollmentReadiness, NqrbVoipEnrollmentReadiness>();
+        services.TryAddSingleton<INqrbVoipDeliveryReadiness, UnavailableNqrbVoipDeliveryReadiness>();
 
 
         services.AddRateLimiter(
             options =>
             {
+                options.AddPolicy(
+                    NqrbVoipRateLimitPolicy,
+                    context => RateLimitPartition.GetFixedWindowLimiter(
+                        GetApplicationIdentityPartitionKey(context),
+                        _ => new FixedWindowRateLimiterOptions
+                        {
+                            AutoReplenishment = true,
+                            PermitLimit = 12,
+                            QueueLimit = 0,
+                            Window = TimeSpan.FromMinutes(1)
+                        }));
+
                 options.AddPolicy(
                     MachineCreateRateLimitPolicy,
                     context => RateLimitPartition.GetFixedWindowLimiter(
@@ -189,6 +211,7 @@ public static class PairingModule
         endpoints.MapPairingEndpoints(machineAuthorization);
         endpoints.MapMobileProfileEndpoints(machineAuthorization);
         endpoints.MapAdminDevicePairingEndpoints();
+        endpoints.MapNqrbVoipEndpoints();
         return endpoints;
     }
 

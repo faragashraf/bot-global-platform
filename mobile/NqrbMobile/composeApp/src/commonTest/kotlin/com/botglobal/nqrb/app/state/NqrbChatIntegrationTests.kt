@@ -277,6 +277,169 @@ class NqrbChatIntegrationTests {
         assertNull(app.chatVoicePlayback.value)
     }
 
+    @Test fun playingAndPausedVoiceKeepTheirPositionThroughRenewalAndQueueUsesNewAuthority() = runTest {
+        for (paused in listOf(false, true)) {
+            val rig = RenewalRig(backgroundScope)
+            rig.app.startup(); rig.app.openChat("thread"); runCurrent()
+            rig.app.playChatVoice(rig.first); runCurrent()
+            rig.player.advanceTo(713)
+            if (paused) rig.player.pause()
+            val before = rig.player.state.value
+            val presentation = rig.app.chatVoicePlayback.value
+            val stops = rig.player.stops
+            // The real controller publishes account=null before its transport disconnect finishes.
+            rig.realtime.disconnectWait = CompletableDeferred()
+            rig.authority.publish(session.copy(accessToken = "token-renewed"))
+            runCurrent()
+            assertNull(rig.chat.state.value.account)
+            assertEquals(before, rig.player.state.value)
+            rig.realtime.disconnectWait!!.complete(Unit); runCurrent()
+            assertEquals(account, rig.chat.state.value.account)
+            assertEquals(before, rig.player.state.value)
+            assertEquals(presentation, rig.app.chatVoicePlayback.value)
+            assertEquals(stops, rig.player.stops)
+            assertEquals(listOf("first-local"), rig.player.played) // No restart at zero.
+            if (paused) rig.app.toggleCurrentChatVoicePlayback()
+            runCurrent(); rig.player.complete(); runCurrent()
+            assertEquals(listOf("first-local", "permanent"), rig.player.played)
+            assertEquals(listOf<String?>("token-renewed"), rig.api.downloadTokens)
+            assertEquals(2, rig.app.chatVoicePlayback.value?.queuePosition)
+        }
+    }
+
+    @Test fun cachedRenewalKeepsLocalPlaybackButOldHintsAndDownloadsCannotCrossTheBinding() = runTest {
+        val rig = RenewalRig(backgroundScope)
+        rig.app.startup(); rig.app.openChat("thread"); runCurrent()
+        val oldHint = rig.realtime.capturedHint()
+        rig.app.playChatVoice(rig.first); runCurrent(); rig.player.advanceTo(911)
+        val before = rig.player.state.value
+        rig.authority.availability.value = NqrbSessionAvailability.CachedLocal(session)
+        runCurrent()
+        assertTrue(rig.app.chatLocalOnly.value)
+        assertEquals(before, rig.player.state.value)
+        rig.authority.publish(session.copy(accessToken = "token-new")); runCurrent()
+        assertEquals(before, rig.player.state.value)
+        val calls = rig.api.messageCalls
+        oldHint(ChatMessageHint(account.applicationId, "thread", "old", 99, "voice", "2026-11-04T00:00:00Z"))
+        runCurrent(); assertEquals(calls, rig.api.messageCalls)
+
+        // A non-cooperative old provider completion cannot autoplay or publish a local key.
+        rig.app.stopChatPlayback(); runCurrent()
+        rig.api.downloadWait = CompletableDeferred()
+        rig.api.nonCancellableDownload = true
+        rig.app.playChatVoice(rig.second); runCurrent()
+        assertEquals(1, rig.api.downloadCalls)
+        rig.authority.publish(session.copy(accessToken = "token-newer")); runCurrent()
+        rig.api.downloadWait!!.complete(Unit); runCurrent()
+        assertEquals(listOf("first-local"), rig.player.played)
+        assertNull(rig.chat.state.value.localVoiceKeys["second-transfer"])
+        assertNull(rig.app.chatVoicePlayback.value)
+        rig.app.playChatVoice(rig.second); runCurrent()
+        assertEquals(listOf("first-local", "permanent"), rig.player.played)
+        assertEquals("token-newer", rig.api.downloadTokens.last())
+    }
+
+    @Test fun renewedPlaybackStillStopsOnLogoutSwitchBackgroundAndCallWithoutOldQueueAdoption() = runTest {
+        for (exit in listOf("logout", "switch", "background", "call")) {
+            val rig = RenewalRig(backgroundScope)
+            rig.app.startup(); rig.app.openChat("thread"); runCurrent()
+            rig.app.playChatVoice(rig.first); runCurrent(); rig.player.advanceTo(613)
+            rig.authority.publish(session.copy(accessToken = "renewed")); runCurrent()
+            when (exit) {
+                "logout" -> rig.app.logout()
+                "switch" -> rig.authority.publish(session.copy(identity = session.identity.copy(subjectId = "other")))
+                "background" -> rig.app.onBackground()
+                "call" -> rig.signals.events.emit(CallSignalingEvent.IncomingOffered(
+                    CallId("synthetic-preemption"), "nqrb", CallParticipant("peer", "Peer")))
+            }
+            runCurrent()
+            assertEquals(ChatPlaybackPhase.Idle, rig.player.state.value.phase, exit)
+            assertNull(rig.app.chatVoicePlayback.value, exit)
+            rig.player.complete(); runCurrent()
+            assertEquals(listOf("first-local"), rig.player.played, exit)
+            assertEquals(0, rig.api.downloadCalls, exit)
+        }
+    }
+
+    @Test fun logoutAndReloginSameSubjectCannotAdoptOldDownloadHintOrRecording() = runTest {
+        val rig = RenewalRig(backgroundScope)
+        rig.app.startup(); rig.app.openChat("thread"); runCurrent()
+        val oldHint = rig.realtime.capturedHint()
+        rig.api.downloadWait = CompletableDeferred(); rig.api.nonCancellableDownload = true
+        rig.app.playChatVoice(rig.second); runCurrent()
+        rig.app.logout(); runCurrent()
+        rig.authority.publish(session.copy(accessToken = "relogin")); rig.app.identity.restore(); runCurrent()
+        assertEquals(account, rig.chat.state.value.account)
+        rig.api.downloadWait!!.complete(Unit); runCurrent()
+        val calls = rig.api.messageCalls
+        oldHint(ChatMessageHint(account.applicationId, "thread", "old", 99, "voice", "2026-11-04T00:00:00Z"))
+        runCurrent()
+        assertEquals(calls, rig.api.messageCalls)
+        assertTrue(rig.player.played.isEmpty())
+        assertNull(rig.chat.state.value.localVoiceKeys["second-transfer"])
+        assertNull(rig.app.chatVoicePlayback.value)
+
+        rig.app.openChat("thread"); rig.app.onForeground(); runCurrent()
+        rig.app.acceptChatStorageDisclosure(); runCurrent()
+        assertEquals(NqrbChatRecordingState.Recording, rig.app.chatRecordingState.value)
+        val cancellations = rig.recorder.cancellations
+        rig.authority.publish(session.copy(accessToken = "renewed-recording")); runCurrent()
+        assertEquals(NqrbChatRecordingState.Recording, rig.app.chatRecordingState.value)
+        assertEquals(cancellations, rig.recorder.cancellations)
+        assertEquals(1, rig.recorder.starts)
+        rig.app.logout(); runCurrent()
+        rig.authority.publish(session.copy(accessToken = "another-login")); runCurrent()
+        assertNotEquals(NqrbChatRecordingState.Recording, rig.app.chatRecordingState.value)
+        assertTrue(rig.recorder.cancellations > cancellations)
+        assertEquals(1, rig.recorder.starts)
+    }
+
+    @Test fun lateHintSyncAndCompletionDuringRebindCannotUseOldAuthority() = runTest {
+        val rig = RenewalRig(backgroundScope)
+        rig.app.startup(); rig.app.openChat("thread"); runCurrent()
+        val oldHint = rig.realtime.capturedHint()
+        rig.api.messagesWait = CompletableDeferred()
+        rig.api.remoteMessages = listOf(message("stale").copy(sequence = 99))
+        val staleSync = backgroundScope.launch {
+            oldHint(ChatMessageHint(account.applicationId, "thread", "stale", 99, "text", "2026-11-04T00:00:00Z"))
+        }
+        runCurrent()
+        rig.api.remoteMessages = emptyList()
+        rig.app.playChatVoice(rig.first); runCurrent()
+        // Finish the current local item while the real binding is temporarily cleared.
+        rig.realtime.disconnectWait = CompletableDeferred()
+        rig.authority.publish(session.copy(accessToken = "next-epoch")); runCurrent()
+        assertNull(rig.chat.state.value.account)
+        rig.player.complete(); runCurrent()
+        assertEquals(0, rig.api.downloadCalls)
+        rig.realtime.disconnectWait!!.complete(Unit)
+        rig.api.messagesWait!!.complete(Unit); runCurrent()
+        staleSync.join()
+        assertTrue(rig.chat.state.value.messages["thread"].orEmpty().none { it.sequence == 99L })
+        val calls = rig.api.messageCalls
+        oldHint(ChatMessageHint(account.applicationId, "thread", "stale", 99, "text", "2026-11-04T00:00:00Z"))
+        runCurrent(); assertEquals(calls, rig.api.messageCalls)
+        assertEquals(listOf("first-local", "permanent"), rig.player.played)
+        assertEquals(listOf<String?>("next-epoch"), rig.api.downloadTokens)
+    }
+
+    @Test fun sameSubjectDifferentIdentityCannotKeepRecordingOrResumeOldPlayback() = runTest {
+        val rig = RenewalRig(backgroundScope)
+        rig.app.startup(); rig.app.openChat("thread"); rig.app.onForeground(); runCurrent()
+        rig.app.playChatVoice(rig.first); runCurrent(); rig.player.pause()
+        rig.app.toggleCurrentChatVoicePlayback() // Queued callback belongs to the old identity.
+        rig.authority.publish(session.copy(identity = session.identity.copy(membershipId = "another-membership")))
+        runCurrent()
+        assertEquals(ChatPlaybackPhase.Idle, rig.player.state.value.phase)
+        assertEquals(listOf("first-local"), rig.player.played)
+        rig.app.acceptChatStorageDisclosure(); runCurrent()
+        assertEquals(NqrbChatRecordingState.Recording, rig.app.chatRecordingState.value)
+        rig.authority.publish(session.copy(identity = session.identity.copy(membershipId = "third-membership")))
+        runCurrent()
+        assertNotEquals(NqrbChatRecordingState.Recording, rig.app.chatRecordingState.value)
+        assertTrue(rig.recorder.cancellations > 0)
+    }
+
     @Test fun validRemoteCompletionPlaysOnceAndRejectedLocalVoiceRemainsPlayable() = runTest {
         val disk = Store(); val voices = Voices(); val player = Player(); val api = Api().apply { downloadWait = CompletableDeferred() }
         val chat = controller(api, disk, voices); val app = app(chat, Recorder(voices), backgroundScope, player)
@@ -612,6 +775,35 @@ class NqrbChatIntegrationTests {
     private fun controller(api: Api, disk: Store, voices: Voices, realtime: ChatRealtime = UnavailableChatRealtime) =
         ChatController(api, disk, voices, realtime, authenticatedIdentityKey = { session.chatIdentityKey() })
 
+    private inner class Authority : FederatedIdentityGateway, NqrbAccountProfileGateway, NqrbSessionAvailabilitySource {
+        override val availability = MutableStateFlow<NqrbSessionAvailability>(NqrbSessionAvailability.Online(session))
+        fun publish(value: MobileSession) { availability.value = NqrbSessionAvailability.Online(value) }
+        fun current() = (availability.value as? NqrbSessionAvailability.Online)?.session
+        override suspend fun restore() = current()
+        override suspend fun refreshAuthority() = current()
+        override suspend fun authenticate(credential: FederatedCredential) = FederatedSignInResult.Rejected
+        override suspend fun logout() { availability.value = NqrbSessionAvailability.Unavailable }
+        override suspend fun load(session: MobileSession) = NqrbAccountProfileResult.RetryableFailure
+    }
+
+    private inner class RenewalRig(scope: CoroutineScope) {
+        val first = message("first", true).copy(sequence = 1, voiceTransferId = "first-transfer")
+        val second = message("second", true).copy(sequence = 2, voiceTransferId = "second-transfer")
+        val authority = Authority()
+        val disk = Store().apply { value = value.copy(
+            messages = mapOf("thread" to listOf(first, second)), localVoiceKeys = mapOf("first-transfer" to "first-local")) }
+        val voices = Voices().apply { permanent = true }
+        val api = Api { authority.current()?.accessToken }
+        val realtime = Realtime { authority.current()?.accessToken }
+        val chat = ChatController(api, disk, voices, realtime, authenticatedIdentityKey = { authority.current()?.chatIdentityKey() })
+        val player = Player()
+        val recorder = Recorder(voices)
+        val signals = Signals()
+        val app = NqrbAppState(identity = FederatedIdentityController(UnavailableFederatedCredentialProvider, authority),
+            accountProfile = authority, chat = chat, chatVoicePlayer = player, chatVoiceRecorder = recorder,
+            calling = CallSessionController(scope, signals, SilentVoice()), push = Push(), callActionScope = scope)
+    }
+
     private inner class Store : ChatDurableStore {
         var value = ChatDurableState(conversations = listOf(conversation))
         var publication: CompletableDeferred<Unit>? = null
@@ -663,6 +855,7 @@ class NqrbChatIntegrationTests {
     private class Player : ChatVoicePlayer by UnavailableChatVoicePlayer {
         var lastKey: String? = null
         val played = mutableListOf<String>()
+        var stops = 0
         var stopEntered: CompletableDeferred<Unit>? = null
         var stopWait: CompletableDeferred<Unit>? = null
         private val mutablePlayback = MutableStateFlow(ChatPlayback())
@@ -684,6 +877,7 @@ class NqrbChatIntegrationTests {
             return true
         }
         override suspend fun stop() {
+            stops++
             stopEntered?.complete(Unit)
             stopWait?.also { stopWait = null }?.await()
             mutablePlayback.value = ChatPlayback()
@@ -692,6 +886,7 @@ class NqrbChatIntegrationTests {
             val current = mutablePlayback.value
             mutablePlayback.value = current.copy(phase = ChatPlaybackPhase.Completed, elapsedMilliseconds = current.durationMilliseconds)
         }
+        fun advanceTo(milliseconds: Int) { mutablePlayback.value = mutablePlayback.value.copy(elapsedMilliseconds = milliseconds) }
     }
     private class Signals : CallSignaling {
         override val events = MutableSharedFlow<CallSignalingEvent>(extraBufferCapacity = 1)
@@ -721,11 +916,13 @@ class NqrbChatIntegrationTests {
         val connected = mutableListOf<String>(); var disconnects = 0
         val activities = mutableListOf<Pair<String, ChatRealtimeActivity>>()
         private var hint: suspend (ChatMessageHint) -> Unit = {}
+        var disconnectWait: CompletableDeferred<Unit>? = null
+        fun capturedHint() = hint
         override suspend fun connect(onHint: suspend (ChatMessageHint) -> Unit) {
             hint = onHint
             credential()?.let(connected::add)
         }
-        override suspend fun disconnect() { disconnects++ }
+        override suspend fun disconnect() { disconnects++; disconnectWait?.await() }
         override suspend fun setPresence(conversationId: String, activity: ChatRealtimeActivity) {
             activities += conversationId to activity
         }
@@ -735,19 +932,28 @@ class NqrbChatIntegrationTests {
         val captured = mutableListOf<String?>(); var textCalls = 0; var voiceCalls = 0
         var conversationCalls = 0; var pagedConversationCalls = 0; var messageCalls = 0
         var remoteMessages = emptyList<ChatMessage>()
+        var messagesWait: CompletableDeferred<Unit>? = null
         val ackTokens = mutableListOf<String?>(); val readTokens = mutableListOf<String?>()
         val upload = CompletableDeferred<Unit>()
         var downloadWait: CompletableDeferred<Unit>? = null
         var downloadCalls = 0
         var downloadFailure: ChatGatewayResult<ByteArray>? = null
+        var nonCancellableDownload = false
+        val downloadTokens = mutableListOf<String?>()
         override suspend fun downloadVoice(transferId: String, expectedLength: Long): ChatGatewayResult<ByteArray> {
-            downloadCalls++; downloadWait?.await()
+            downloadCalls++
+            if (nonCancellableDownload) withContext(NonCancellable) { downloadWait?.await() } else downloadWait?.await()
             return downloadFailure ?: ChatGatewayResult.Success(aacBytes())
         }
         override suspend fun snapshot(): ChatGateway {
             val token = credential?.invoke(); captured += token
             return object : ChatGateway by this@Api {
                 override suspend fun context() = if (credential != null && token != credential.invoke()) ChatGatewayResult.AuthenticationRequired else ChatGatewayResult.Success(account)
+                override suspend fun downloadVoice(transferId: String, expectedLength: Long): ChatGatewayResult<ByteArray> {
+                    downloadTokens += token
+                    val result = this@Api.downloadVoice(transferId, expectedLength)
+                    return if (credential != null && token != credential.invoke()) ChatGatewayResult.AuthenticationRequired else result
+                }
                 override suspend fun conversations(cursor: String?): ChatGatewayResult<ChatPage<ChatConversation>> {
                     if (credential != null && token != credential.invoke()) return ChatGatewayResult.AuthenticationRequired
                     return this@Api.conversations(cursor)
@@ -776,7 +982,9 @@ class NqrbChatIntegrationTests {
         }
         override suspend fun messages(conversationId: String, afterSequence: Long): ChatGatewayResult<ChatPage<ChatMessage>> {
             messageCalls++
-            return ChatGatewayResult.Success(ChatPage(remoteMessages.filter { it.conversationId == conversationId && it.sequence > afterSequence }, false))
+            val rows = remoteMessages.filter { it.conversationId == conversationId && it.sequence > afterSequence }
+            messagesWait?.let { withContext(NonCancellable) { it.await() } }
+            return ChatGatewayResult.Success(ChatPage(rows, false))
         }
         override suspend fun sendText(message: PendingChatText): ChatGatewayResult<ChatMessage> { textCalls++; upload.await(); return ChatGatewayResult.Success(message(message.clientMessageId).copy(text = message.text)) }
         override suspend fun sendVoice(conversationId: String, clientMessageId: String, draft: ChatVoiceDraft, bytes: ByteArray): ChatGatewayResult<ChatMessage> {

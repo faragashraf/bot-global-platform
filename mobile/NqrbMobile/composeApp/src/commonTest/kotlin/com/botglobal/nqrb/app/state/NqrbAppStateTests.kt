@@ -90,6 +90,43 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalCoroutinesApi::class)
 class NqrbAppStateTests {
     @Test
+    fun homeRefreshLeavesHistorySelectionAndBadgeUntouched() = runTest {
+        val items = listOf(CallHistoryItem("home-call", "incoming", "Synthetic", "missed", "2026-11-06T10:00:00Z", 0, 0))
+        val gateway = FixedCallActivityGateway(items)
+        val history = CallActivityController(gateway)
+        val home = NqrbHomeCallActivity(gateway)
+        val state = NqrbAppState(
+            identity = FederatedIdentityController(FixedCredentials, FixedIdentityGateway(session(), FederatedSignInResult.Rejected)),
+            callActivity = history, homeCallActivity = home, callActionScope = backgroundScope,
+        )
+        state.startup(); runCurrent()
+        history.loadHistory(CallHistoryFilter.Incoming); runCurrent()
+        val before = history.state.value
+        val badge = state.missedCallBadgeCount.value
+        state.refreshHomeCallActivity(); runCurrent()
+        assertEquals(before, history.state.value)
+        assertEquals(badge, state.missedCallBadgeCount.value)
+        assertEquals(items, home.state.value.rows)
+    }
+
+    @Test
+    fun homeCacheIsInvalidatedBeforeAccountTeardownCallback() = runTest {
+        val home = NqrbHomeCallActivity(FixedCallActivityGateway(listOf(
+            CallHistoryItem("home-call", "incoming", "Synthetic", "completed", "2026-11-06T10:00:00Z", 1, 0))))
+        var clearedBeforeCallback = false
+        val state = NqrbAppState(
+            identity = FederatedIdentityController(FixedCredentials, FixedIdentityGateway(session(), FederatedSignInResult.Rejected)),
+            homeCallActivity = home, callActionScope = backgroundScope,
+            onBeforeAccountTeardown = { clearedBeforeCallback = home.state.value.owner == null && home.state.value.rows.isEmpty() },
+        )
+        state.startup(); runCurrent()
+        assertEquals(1, home.state.value.rows.size)
+        state.logout(); runCurrent()
+        assertTrue(clearedBeforeCallback)
+        assertEquals(emptyList(), home.state.value.rows)
+    }
+
+    @Test
     fun tapping_another_contact_during_a_call_returns_to_the_current_call_without_dialing() = runTest {
         val signaling = RecordingCallSignaling()
         val state = NqrbAppState(
@@ -586,7 +623,11 @@ class NqrbAppStateTests {
         val voice = RecordingVoiceRoom()
         val platform = RecordingCallPlatform()
         val calling = CallSessionController(backgroundScope, signaling, voice, platform)
-        val state = NqrbAppState(calling = calling, callActionScope = backgroundScope)
+        val state = NqrbAppState(
+            identity = FederatedIdentityController(FixedCredentials, FixedIdentityGateway(session(), FederatedSignInResult.Rejected)),
+            calling = calling, callActionScope = backgroundScope,
+        )
+        state.startup()
         val offer = CallSignalingEvent.IncomingOffered(
             CallId("incoming"),
             "nqrb",

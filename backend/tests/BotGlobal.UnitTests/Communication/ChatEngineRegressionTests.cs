@@ -20,6 +20,38 @@ namespace BotGlobal.UnitTests.Communication;
 public sealed class ChatEngineRegressionTests
 {
     [Fact]
+    public async Task Nqrb_paired_installation_and_existing_credential_capability_are_freshly_checked()
+    {
+        await using var f = await AccountChatFixture.Sqlite(); var id = await f.Seed("middle", "peer");
+        f.Actor.Current = f.Actor.Current with { Mechanism = BotGlobal.Contracts.Communication.ChatActorMechanism.PairedDevice, InstallationId = f.Routes.Device };
+        var request = f.Request(); var valid = true;
+        request.Items[BotGlobal.Contracts.Communication.ChatConnectionCredential.Key(f.Actor.Current.Mechanism)] =
+            new BotGlobal.Contracts.Communication.ChatConnectionCredential((_, _) => Task.FromResult(valid));
+        var engine = f.Engine(request: request);
+        Assert.NotNull(await engine.ListMessagesAsync(id, 0, 10, default));
+        valid = false; Assert.Null(await engine.ListMessagesAsync(id, 0, 10, default));
+        valid = true; f.Routes.Active = false; Assert.Null(await engine.ListMessagesAsync(id, 0, 10, default));
+    }
+
+    [Fact]
+    public async Task Nqrb_revoked_counterpart_denies_all_mutation_and_history_entrypoints()
+    {
+        await using var f = await AccountChatFixture.Sqlite();
+        var id = await f.Seed("middle", "peer");
+        var message = await f.Db.ChatMessages.FirstAsync(x => x.ConversationId == id);
+        f.Actor.Current = f.Actor.Current with { SubjectId = "peer" };
+        f.Directory.Inactive["middle"] = 0;
+        var engine = f.Engine();
+        Assert.Null(await engine.CreateOrGetDirectAsync("middle", default));
+        Assert.Null(await engine.ListMessagesAsync(id, 0, 10, default));
+        Assert.Empty((await engine.ListConversationsAsync(null, 10, default)).Items);
+        Assert.True((await engine.EditTextAsync(id, message.Id, "changed", default)).Forbidden);
+        Assert.True((await engine.DeleteMessageAsync(id, message.Id, default)).Forbidden);
+        Assert.Null(await engine.AdvanceReadReceiptAsync(id, 1, default));
+        Assert.True((await engine.SendTextAsync(id, "late", "changed", default)).Forbidden);
+    }
+
+    [Fact]
     public async Task IdenticalClientIdCannotReturnMessageFromAnotherConversation()
     {
         await using var fixture = await Fixture.CreateAsync();

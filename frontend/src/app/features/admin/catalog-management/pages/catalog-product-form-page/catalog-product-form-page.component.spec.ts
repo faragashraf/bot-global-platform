@@ -159,6 +159,31 @@ describe('CatalogProductFormPageComponent', () => {
     );
   });
 
+  it('keeps incomplete optional bilingual fields saveable as a draft', () => {
+    const { component, catalog } = configure(null);
+    component.form.patchValue({
+      slug: 'incomplete-optional-draft',
+      en: {
+        name: 'English',
+        shortDescription: 'English short',
+        description: 'English description',
+        displayStatus: 'Available'
+      },
+      ar: {
+        name: 'العربية',
+        shortDescription: 'وصف مختصر',
+        description: 'الوصف العربي',
+        displayStatus: ''
+      }
+    });
+
+    component.submit();
+
+    const request = catalog.createProduct.mock.calls[0][0] as AdminCatalogProductWriteRequest;
+    expect(request.localizations.en.displayStatus).toBe('Available');
+    expect(request.localizations.ar.displayStatus).toBeNull();
+  });
+
   it('keeps one save in flight and prevents duplicate submission', () => {
     const save = new Subject<AdminCatalogProductDetail>();
     const { component, catalog } = configure(null);

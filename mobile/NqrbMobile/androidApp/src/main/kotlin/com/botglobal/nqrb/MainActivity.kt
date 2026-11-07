@@ -20,13 +20,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.botglobal.mobile.platform.appearance.ResolvedAppearance
 import com.botglobal.mobile.platform.appearance.AppearanceController
 import com.botglobal.mobile.platform.appearance.AppearancePreference
 import com.botglobal.mobile.platform.calling.CallingDirectoryController
-import com.botglobal.mobile.platform.device.AndroidRuntimePermissionController
+import com.botglobal.mobile.platform.device.PermissionState
 import com.botglobal.mobile.platform.device.PermissionKind
 import com.botglobal.mobile.platform.identity.AndroidGoogleCredentialProvider
 import com.botglobal.mobile.platform.identity.FederatedIdentityController
@@ -41,10 +42,26 @@ import com.botglobal.nqrb.app.state.NqrbRingtoneSettings
 import com.botglobal.nqrb.app.ui.NqrbApp
 import com.botglobal.nqrb.calling.NqrbOngoingCallService
 import com.botglobal.nqrb.calling.NqrbRingtonePlayer
+import com.botglobal.nqrb.calling.AndroidIncomingIntents
+import com.botglobal.nqrb.calling.AndroidIncomingAction
+import com.botglobal.nqrb.calling.AndroidIncomingReady
+import com.botglobal.nqrb.calling.AndroidIncomingPermissionController
+import com.botglobal.nqrb.calling.AndroidIncomingPermissionHost
+import com.botglobal.nqrb.calling.AndroidIncomingReadyDelivery
+import com.botglobal.nqrb.calling.incomingPrincipal
+import com.botglobal.nqrb.app.ui.LocalNqrbIncomingPresentation
+import androidx.compose.runtime.CompositionLocalProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.CancellationException
 
 class MainActivity : ComponentActivity() {
     private lateinit var appState: NqrbAppState
     private var isForeground = false
+    private val incomingScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     @Volatile private var hasValidatedNetwork = false
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
@@ -82,17 +99,12 @@ class MainActivity : ComponentActivity() {
     private val notificationPermissionRequest = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { notificationsEnabled = callNotificationsEnabled() }
-    private val permissionController = AndroidRuntimePermissionController(
-        activity = this,
-        permissions = mapOf(
-            PermissionKind.Microphone to listOf(Manifest.permission.RECORD_AUDIO),
-        ),
-    )
+    private val permissionController = AndroidIncomingPermissionController(NqrbIncomingPermissionHost(this))
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        configureIncomingCallPresentation(intent)
+        configureIncomingCallPresentation(false)
         enableEdgeToEdge()
         val nqrbApplication = application as NqrbApplication
         val sessionVault = nqrbApplication.sessionVault
@@ -109,7 +121,7 @@ class MainActivity : ComponentActivity() {
             ),
             identity = FederatedIdentityController(
                 credentials = AndroidGoogleCredentialProvider(this, BuildConfig.GOOGLE_SERVER_CLIENT_ID),
-                gateway = nqrbApplication.identityApi,
+                gateway = nqrbApplication.incomingIdentityGateway,
             ),
             calling = nqrbApplication.callRuntime.session,
             callingDirectory = CallingDirectoryController(nqrbApplication.callingDirectoryApi),
@@ -118,13 +130,15 @@ class MainActivity : ComponentActivity() {
                 AndroidPreferenceStore(this, NqrbOngoingCallService.RingtonePreferences),
             ),
             callActivity = nqrbApplication.callActivity,
+            homeCallActivity = nqrbApplication.homeCallActivity,
             chat = nqrbApplication.chat,
             chatVoiceRecorder = nqrbApplication.chatVoiceRecorder,
             chatVoicePlayer = nqrbApplication.chatVoicePlayer,
             notificationInbox = nqrbApplication.notificationInbox,
             push = nqrbApplication.firebaseMessagingRuntime,
             accountDeletion = nqrbApplication.accountDeletionApi,
-            accountProfile = nqrbApplication.identityApi,
+            accountProfile = nqrbApplication.incomingAccountProfile,
+            sessionAvailability = nqrbApplication.incomingAvailability,
             localAccountDataCleaner = nqrbApplication.localAccountDataCleaner,
             permissions = permissionController,
             openMicrophoneSettings = {
@@ -142,8 +156,19 @@ class MainActivity : ComponentActivity() {
             chatPreferences = chatPreferenceStore,
             currentVersion = BuildConfig.VERSION_NAME,
             platform = "android",
+            onBeforeAccountTeardown = { nqrbApplication.incomingTickets.revoke() },
+            onAcceptIncomingCall = nqrbApplication.callRuntime::acceptIncoming,
+            onRejectIncomingCall = nqrbApplication.callRuntime::rejectIncoming,
+            callAccountAuthorityEpoch = { nqrbApplication.incomingTickets.account()?.epoch.orEmpty() },
         )
+        nqrbApplication.callRuntime.incomingActionsAllowed = {
+            appState.accountActionState.value !in setOf(
+                com.botglobal.nqrb.app.state.NqrbAccountActionState.SigningOut,
+                com.botglobal.nqrb.app.state.NqrbAccountActionState.Deleting)
+        }
+        nqrbApplication.incomingTickets.actionsAllowed = nqrbApplication.callRuntime.incomingActionsAllowed
         setContent {
+            CompositionLocalProvider(LocalNqrbIncomingPresentation provides { callId, visible -> nqrbApplication.callRuntime.renderedIncoming(this@MainActivity, callId, visible) }) {
             NqrbApp(
                 appState = appState,
                 onResolvedAppearanceChanged = ::applySystemBarAppearance,
@@ -156,34 +181,59 @@ class MainActivity : ComponentActivity() {
                 onOpenStoreDestination = ::openStoreDestination,
                 callTime = ::androidCallTime,
             )
+            }
         }
         getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(networkCallback)
         handleInviteIntent(intent)
         handleChatNotificationIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        configureIncomingCallPresentation(intent)
+        configureIncomingCallPresentation(false)
         handleInviteIntent(intent)
         handleChatNotificationIntent(intent)
+        handleIncomingIntent(intent)
+        (application as NqrbApplication).callRuntime.takeUnlockedView()?.let(appState::showCurrentCall)
     }
 
     override fun onResume() {
         super.onResume()
         isForeground = true
+        if (!getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked) configureIncomingCallPresentation(false)
+        (application as NqrbApplication).callRuntime.resumeHost(this)
+        (application as NqrbApplication).callRuntime.focusHost(this, hasWindowFocus())
         notificationsEnabled = callNotificationsEnabled()
         appState.onForeground()
+        (application as NqrbApplication).callRuntime.takeUnlockedView()?.let(appState::showCurrentCall)
     }
 
     override fun onPause() {
         isForeground = false
-        appState.onBackground()
+        (application as NqrbApplication).callRuntime.pauseHost(this)
+        appState.onCallHostPaused()
+        appState.onBackground(preserveMicrophoneAttempt = true)
         super.onPause()
     }
 
+    override fun onStop() {
+        configureIncomingCallPresentation(false)
+        appState.onCallHostStopped()
+        super.onStop()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        (application as NqrbApplication).callRuntime.focusHost(this, hasFocus)
+    }
+
     override fun onDestroy() {
+        permissionController.destroy()
+        incomingScope.cancel()
+        appState.onCallHostStopped()
+        (application as NqrbApplication).callRuntime.forgetHost(this)
         getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkCallback)
         ringtonePreview.stop()
         super.onDestroy()
@@ -292,25 +342,174 @@ class MainActivity : ComponentActivity() {
 
     private fun isOpaqueUuid(value: String) = runCatching { java.util.UUID.fromString(value) }.isSuccess
 
-    private fun configureIncomingCallPresentation(intent: Intent?) {
-        val showOverLockScreen =
-            intent?.getBooleanExtra(NqrbOngoingCallService.ExtraShowOverLockScreen, false) == true
+    private fun handleIncomingIntent(intent: Intent?) {
+        intent?.let { AndroidIncomingIntents.forward(this, it) }?.let(::startActivity)
+    }
+
+    private fun configureIncomingCallPresentation(@Suppress("UNUSED_PARAMETER") showOverLockScreen: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(showOverLockScreen)
-            setTurnScreenOn(showOverLockScreen)
+            setShowWhenLocked(false)
+            setTurnScreenOn(false)
         } else {
             @Suppress("DEPRECATION")
-            if (showOverLockScreen) {
-                window.addFlags(
+            window.clearFlags(
                     WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
                         WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
-                )
-            } else {
-                window.clearFlags(
-                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
-                )
+            )
+        }
+    }
+}
+
+/** Shared by Nqrb's two hosts only; no shared permission or ENPO behavior changes. */
+private class NqrbIncomingPermissionHost(private val activity: ComponentActivity) : AndroidIncomingPermissionHost {
+    private val preferences by lazy { activity.getSharedPreferences("nqrb_microphone_permission", android.content.Context.MODE_PRIVATE) }
+    private val history by lazy { com.botglobal.nqrb.calling.AndroidIncomingPermissionHistory(
+        { preferences.getInt("actual_denials", 0) },
+        { preferences.edit().putInt("actual_denials", it).apply() },
+    ) }
+    override fun state(permission: PermissionKind): PermissionState = if (permission != PermissionKind.Microphone) PermissionState.Unavailable
+        else history.state(activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
+            activity.shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO))
+    override fun launch(key: String, permission: PermissionKind, result: (PermissionState) -> Unit): () -> Unit {
+        val launcher = activity.activityResultRegistry.register(key, ActivityResultContracts.RequestPermission()) { granted ->
+            result(history.outcome(granted && activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
+                activity.shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)))
+        }
+        try { launcher.launch(Manifest.permission.RECORD_AUDIO) }
+        catch (failure: Exception) { history.launchFailed(); launcher.unregister(); throw failure }
+        return launcher::unregister
+    }
+}
+
+/** Opaque, separate task: no instance of NqrbApp or its private social shell exists here. */
+class NqrbIncomingCallActivity : ComponentActivity() {
+    private val app get() = application as NqrbApplication
+    private val work = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val resumed = kotlinx.coroutines.flow.MutableStateFlow(false)
+    private val permissions = AndroidIncomingPermissionController(NqrbIncomingPermissionHost(this))
+    private var target by mutableStateOf<AndroidIncomingReady?>(null)
+    private var snapshot by mutableStateOf<com.botglobal.mobile.platform.calling.CallSessionSnapshot?>(null)
+    private var admission = true
+    private val mediaControls by lazy {
+        com.botglobal.nqrb.calling.AndroidIncomingMediaControls(work, app.callRuntime.session, ::callHostCurrent)
+    }
+    private val actions by lazy {
+        com.botglobal.nqrb.calling.AndroidIncomingHostActions(work, permissions, resumed, ::targetCurrent) { ready, current ->
+            app.callRuntime.acceptIncoming(ready.ticket.callId, ready.owner, current)
+        }
+    }
+    private fun callHostCurrent(ready: AndroidIncomingReady): Boolean = admission && target === ready &&
+        app.incomingTickets.actionsAllowed() && app.incomingTickets.account() ==
+            com.botglobal.nqrb.calling.AndroidIncomingAccount(ready.ticket.principal, ready.ticket.accountEpoch) &&
+        app.callRuntime.session.state.value.callId == ready.ticket.callId &&
+        com.botglobal.nqrb.calling.AndroidCallPlatformLifecycle.isOwnerCurrent(ready.owner)
+    private fun authorityCurrent(ready: AndroidIncomingReady): Boolean = callHostCurrent(ready) &&
+        System.currentTimeMillis() < minOf(ready.ticket.expiresAt, ready.proof.expiresAt)
+    private fun targetCurrent(ready: AndroidIncomingReady): Boolean = authorityCurrent(ready) &&
+        app.callRuntime.session.state.value.let { it.state in setOf(
+            com.botglobal.mobile.platform.calling.CallState.Ringing, com.botglobal.mobile.platform.calling.CallState.Answering,
+            com.botglobal.mobile.platform.calling.CallState.Connecting, com.botglobal.mobile.platform.calling.CallState.Active) }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // The platform manifest theme supplies an opaque first buffer, even before Compose exists.
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        lockscreen(false)
+        setContent {
+            val prompt by actions.explanation.collectAsState()
+            val blocked by actions.blocked.collectAsState()
+            CompositionLocalProvider(LocalNqrbIncomingPresentation provides { callId, visible -> app.callRuntime.renderedIncoming(this@NqrbIncomingCallActivity, callId, visible) }) {
+                val captured = target
+                com.botglobal.nqrb.app.ui.NqrbCallOnlyScreen(snapshot,
+                    com.botglobal.nqrb.app.ui.NqrbCallControls(
+                        answer = { captured?.takeIf(::targetCurrent)?.let(actions::answer) },
+                        reject = { captured?.takeIf(::targetCurrent)?.let { ready ->
+                            actions.stop()
+                            // The shared controller owns Ringing admission; our immutable authority
+                            // fence survives its own authorized Ending reservation and wire wait.
+                            work.launch { app.callRuntime.rejectIncoming(ready.ticket.callId, ready.owner) { authorityCurrent(ready) } }
+                        } },
+                        end = { captured?.takeIf { callHostCurrent(it) && app.callRuntime.session.state.value.state != com.botglobal.mobile.platform.calling.CallState.Ending }?.let { ready -> work.launch { app.callRuntime.session.end(ready.owner,
+                            com.botglobal.mobile.platform.calling.CallTerminationReason.Local) } } },
+                        mute = { muted -> captured?.takeIf(::callHostCurrent)?.let { ready ->
+                            mediaControls.mute(ready, muted)
+                        } },
+                        route = { route -> captured?.takeIf(::callHostCurrent)?.let { ready ->
+                            mediaControls.route(ready, route)
+                        } }, dismiss = { leave(openMain = true) }),
+                    { leave(openMain = true) }, prompt, actions::continueAttempt, actions::cancel, blocked)
             }
+        }
+        val action = AndroidIncomingIntents.read(intent)
+        if (savedInstanceState != null || action == null || action.second == AndroidIncomingAction.Reject) { leave(); return }
+        val trusted = app.incomingTickets.peek(action.first, action.second)
+        if (trusted == null) { leave(); return }
+        fun admitted() = admission && app.incomingTickets.actionsAllowed() && System.currentTimeMillis() < trusted.expiresAt &&
+            app.incomingTickets.account() == com.botglobal.nqrb.calling.AndroidIncomingAccount(trusted.principal, trusted.accountEpoch)
+        work.launch {
+            try {
+                // One explicit startup operation, never UI-tick network polling or general AppState startup.
+                if (!admitted()) { leave(); return@launch }
+                val identity = kotlinx.coroutines.withTimeoutOrNull((trusted.expiresAt - System.currentTimeMillis()).coerceAtLeast(1)) {
+                    app.incomingCallReadiness.session(currentProcess = trusted.processInstance == com.botglobal.nqrb.calling.AndroidIncomingProcessInstance.value)
+                } ?: run { leave(); return@launch }
+                if (!admitted()) { leave(); return@launch }
+                val ready = app.callRuntime.consumeIncoming(action.first, action.second, ::admitted) ?: run { leave(); return@launch }
+                if (!admission || incomingPrincipal(identity) != ready.ticket.principal || !app.callRuntime.incomingCurrent(ready)) { leave(); return@launch }
+                target = ready
+                snapshot = app.callRuntime.session.state.value
+                // Validation precedes flags; flags precede RESUMED, avoiding a keyguard circular wait.
+                lockscreen(true)
+                if (ready.ticket.action == AndroidIncomingAction.Answer) actions.answer(ready)
+                app.callRuntime.session.state.collect { value ->
+                    if (value.callId != ready.ticket.callId || !com.botglobal.nqrb.calling.AndroidCallPlatformLifecycle.isOwnerCurrent(ready.owner) ||
+                        app.incomingTickets.account() != com.botglobal.nqrb.calling.AndroidIncomingAccount(ready.ticket.principal, ready.ticket.accountEpoch) ||
+                        value.state !in setOf(com.botglobal.mobile.platform.calling.CallState.Ringing,
+                            com.botglobal.mobile.platform.calling.CallState.Answering, com.botglobal.mobile.platform.calling.CallState.Connecting,
+                            com.botglobal.mobile.platform.calling.CallState.Active, com.botglobal.mobile.platform.calling.CallState.Reconnecting,
+                            com.botglobal.mobile.platform.calling.CallState.Ending)) leave()
+                    else snapshot = value
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { leave() }
+        }
+        // Local authority/expiry fence only; no network, adoption or implicit Answer on resume.
+        work.launch {
+            while (admission) {
+                val ready = target
+                if (ready != null && (app.incomingTickets.account() != com.botglobal.nqrb.calling.AndroidIncomingAccount(ready.ticket.principal, ready.ticket.accountEpoch) ||
+                    app.callRuntime.session.state.value.state == com.botglobal.mobile.platform.calling.CallState.Ringing && System.currentTimeMillis() >= ready.ticket.expiresAt)) leave()
+                kotlinx.coroutines.delay(100)
+            }
+        }
+    }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); leave() }
+    override fun onResume() {
+        super.onResume(); resumed.value = true
+        app.callRuntime.resumeHost(this); app.callRuntime.focusHost(this, hasWindowFocus())
+    }
+    override fun onWindowFocusChanged(hasFocus: Boolean) { super.onWindowFocusChanged(hasFocus); app.callRuntime.focusHost(this, hasFocus) }
+    override fun onPause() { resumed.value = false; app.callRuntime.pauseHost(this); super.onPause() }
+    override fun onStop() { leave(); super.onStop() }
+    override fun onDestroy() { admission = false; actions.stop(); permissions.destroy(); work.cancel(); app.callRuntime.forgetHost(this); super.onDestroy() }
+    private fun leave(openMain: Boolean = false) {
+        if (!admission) return
+        admission = false; resumed.value = false; actions.stop()
+        lockscreen(false) // Opaque call buffer remains until this task is removed.
+        if (openMain && !getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked) {
+            // Unlock is positively observed before transitioning to the ordinary task. No Answer
+            // capability or permission result is forwarded, consumed again or replayed there.
+            target?.let(app.callRuntime::offerUnlockedView)
+            startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+        finishAndRemoveTask()
+    }
+    private fun lockscreen(allowed: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) { setShowWhenLocked(allowed); setTurnScreenOn(allowed) }
+        else {
+            @Suppress("DEPRECATION")
+            val flags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            if (allowed) window.addFlags(flags) else window.clearFlags(flags)
         }
     }
 }

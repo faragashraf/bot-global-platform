@@ -86,6 +86,16 @@ public sealed class ChatConnectionRegistry
         }
     }
 
+    public void Invalidate(ChatApplication application, string subject)
+    {
+        foreach (var (id, subscription) in _connections.ToArray())
+        {
+            if (subscription.Actor.Application != application ||
+                !string.Equals(subscription.Actor.SubjectId, subject, StringComparison.Ordinal)) continue;
+            Invalidate(id, subscription);
+        }
+    }
+
     public async Task SendAsync(ChatMessageHint hint, string subject, IServiceProvider services, IHubContext<ChatHub> hub, CancellationToken token)
     {
         foreach (var (id, subscription) in _connections.ToArray())

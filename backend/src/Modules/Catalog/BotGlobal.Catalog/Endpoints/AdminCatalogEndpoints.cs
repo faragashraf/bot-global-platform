@@ -57,6 +57,25 @@ public static class AdminCatalogEndpoints
             .ProducesProblem(StatusCodes.Status401Unauthorized)
             .ProducesProblem(StatusCodes.Status403Forbidden);
 
+        group.MapPost(
+                "/products/{id:guid}/publish",
+                PublishProductAsync)
+            .Produces<AdminCatalogProductDetailDto>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .ProducesValidationProblem(StatusCodes.Status422UnprocessableEntity)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden);
+
+        group.MapPost(
+                "/products/{id:guid}/archive",
+                ArchiveProductAsync)
+            .Produces<AdminCatalogProductDetailDto>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
+            .ProducesProblem(StatusCodes.Status403Forbidden);
+
         return endpoints;
     }
 
@@ -94,6 +113,28 @@ public static class AdminCatalogEndpoints
         CancellationToken cancellationToken)
     {
         var result = await commands.UpdateAsync(id, request, cancellationToken);
+        return result.Failure is null
+            ? Results.Ok(result.Product)
+            : Failure(result.Failure);
+    }
+
+    private static async Task<IResult> PublishProductAsync(
+        Guid id,
+        [FromServices] IAdminCatalogCommandService commands,
+        CancellationToken cancellationToken)
+    {
+        var result = await commands.PublishAsync(id, cancellationToken);
+        return result.Failure is null
+            ? Results.Ok(result.Product)
+            : Failure(result.Failure);
+    }
+
+    private static async Task<IResult> ArchiveProductAsync(
+        Guid id,
+        [FromServices] IAdminCatalogCommandService commands,
+        CancellationToken cancellationToken)
+    {
+        var result = await commands.ArchiveAsync(id, cancellationToken);
         return result.Failure is null
             ? Results.Ok(result.Product)
             : Failure(result.Failure);

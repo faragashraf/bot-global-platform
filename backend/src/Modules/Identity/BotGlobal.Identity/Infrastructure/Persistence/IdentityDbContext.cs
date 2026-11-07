@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using BotGlobal.Identity.Domain;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
@@ -19,6 +20,36 @@ public sealed class IdentityDbContext(
     public DbSet<ApplicationAccountDeletionRequest> AccountDeletionRequests => Set<ApplicationAccountDeletionRequest>();
 
     public DbSet<MobileVersionPolicy> MobileVersionPolicies => Set<MobileVersionPolicy>();
+
+    public override int SaveChanges() => SaveChanges(true);
+
+    public override int SaveChanges(bool acceptAllChangesOnSuccess)
+    {
+        StampPostgreSqlRequestVersions();
+        return base.SaveChanges(acceptAllChangesOnSuccess);
+    }
+
+    public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default) =>
+        SaveChangesAsync(true, cancellationToken);
+
+    public override Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        StampPostgreSqlRequestVersions();
+        return base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+    }
+
+    private void StampPostgreSqlRequestVersions()
+    {
+        if (!Database.IsNpgsql()) return;
+        ChangeTracker.DetectChanges();
+        foreach (var entry in ChangeTracker.Entries<ApplicationAccountDeletionRequest>()
+            .Where(x => x.State is EntityState.Added or EntityState.Modified))
+        {
+            // Never change OriginalValue: stale UPDATE/DELETE must continue to fail.
+            entry.Property(x => x.RowVersion).CurrentValue = RandomNumberGenerator.GetBytes(32);
+        }
+    }
 
     protected override void OnModelCreating(
         ModelBuilder builder)
@@ -76,5 +107,12 @@ public sealed class IdentityDbContext(
         builder.ApplyConfiguration(new MobileApplicationSessionConfiguration());
         builder.ApplyConfiguration(new ApplicationAccountDeletionRequestConfiguration());
         builder.ApplyConfiguration(new MobileVersionPolicyConfiguration());
+        if (isPostgreSql)
+        {
+            // PostgreSQL has no SQL Server-style bytea generator. Keep the existing physical
+            // column and original-value CAS; supply a new token at the unit-of-work boundary.
+            builder.Entity<ApplicationAccountDeletionRequest>().Property(x => x.RowVersion)
+                .ValueGeneratedNever().IsConcurrencyToken();
+        }
     }
 }

@@ -1,4 +1,5 @@
 using System.Data;
+using System.Security.Claims;
 using BotGlobal.Communication.Domain.Chat;
 using BotGlobal.Communication.Infrastructure.Persistence;
 using BotGlobal.Contracts.Communication;
@@ -23,8 +24,11 @@ internal sealed class ChatEngine(
     TimeProvider clock,
     ChatConnectionRegistry? connections = null,
     IHubContext<ChatHub>? hub = null,
-    IServiceProvider? services = null) : IChatEngine
+    IServiceProvider? services = null,
+    IChatAccountOperationGate? operationGate = null) : IChatEngine
 {
+    private (ChatActor Actor, string Reference)? operationIdentity;
+
     public async Task<ChatConversationView?> CreateOrGetDirectAsync(string reference, CancellationToken cancellationToken)
     {
         var context = await RequireContextAsync(cancellationToken);
@@ -35,6 +39,20 @@ internal sealed class ChatEngine(
         if (self is null || counterpart is null || string.Equals(actor.SubjectId, counterpart.SubjectId, StringComparison.Ordinal) ||
             !await policy.CanStartDirectConversationAsync(actor, self, counterpart, cancellationToken)) return null;
 
+        await using var lease = await Gate.AcquireAsync(actor.Application, [actor.SubjectId, counterpart.SubjectId], cancellationToken);
+        if (IsNqrb(actor))
+        {
+            db.ChangeTracker.Clear();
+            var refreshedContext = await RequireContextAsync(cancellationToken);
+            if (refreshedContext is null || refreshedContext.Value.Actor != actor) return null;
+            var refreshedSelf = await directory.FindBySubjectAsync(actor.Application, actor.SubjectId, cancellationToken);
+            if (refreshedSelf is null || refreshedSelf.Reference != self.Reference) return null;
+            self = refreshedSelf;
+            var fresh = await directory.FindByReferenceAsync(actor.Application, reference.Trim(), cancellationToken);
+            if (self is null || fresh is null || fresh.SubjectId != counterpart.SubjectId || fresh.Reference != counterpart.Reference ||
+                !await policy.CanStartDirectConversationAsync(actor, self, fresh, cancellationToken)) return null;
+            counterpart = fresh;
+        }
         var pairKey = ChatConversation.CreatePairKey(actor.SubjectId, counterpart.SubjectId);
         var existing = await db.ChatConversations.SingleOrDefaultAsync(x =>
             x.ApplicationId == actor.Application.ApplicationId && x.DirectPairKey == pairKey, cancellationToken);
@@ -72,8 +90,22 @@ internal sealed class ChatEngine(
         }
         else if (before.HasValue) query = query.Where(x => x.UpdatedAtUtc < before.Value);
         var rows = await query.OrderByDescending(x => x.UpdatedAtUtc).ThenByDescending(x => x.Id).Take(take + 1).ToListAsync(cancellationToken);
+        await using var lease = await Gate.AcquireAsync(actor.Application,
+            rows.SelectMany(x => new[] { x.FirstSubjectId, x.SecondSubjectId }).Append(actor.SubjectId), cancellationToken);
+        if (IsNqrb(actor))
+        {
+            var refreshedContext = await RequireContextAsync(cancellationToken);
+            if (refreshedContext is null || refreshedContext.Value.Actor != actor) return new([], false);
+            var selected = rows.Select(x => x.Id).ToArray();
+            rows = await query.Where(x => selected.Contains(x.Id)).OrderByDescending(x => x.UpdatedAtUtc)
+                .ThenByDescending(x => x.Id).Take(take + 1).ToListAsync(cancellationToken);
+        }
         var views = new List<ChatConversationView>();
-        foreach (var row in rows.Take(take)) views.Add(await ToConversationViewAsync(row, actor, directory, cancellationToken));
+        foreach (var row in rows.Take(take))
+        {
+            if (IsNqrb(actor) && await directory.FindBySubjectAsync(actor.Application, row.Counterpart(actor.SubjectId), cancellationToken) is null) continue;
+            views.Add(await ToConversationViewAsync(row, actor, directory, cancellationToken));
+        }
         var last = rows.Take(take).LastOrDefault();
         return new ChatPage<ChatConversationView>(views, rows.Count > take, NextConversationCursor:
             rows.Count > take && last is not null ? $"{last.UpdatedAtUtc.UtcTicks}|{last.Id:D}" : null);
@@ -84,6 +116,8 @@ internal sealed class ChatEngine(
         var context = await RequireContextAsync(cancellationToken);
         if (context is null || conversationId == Guid.Empty || afterSequence < 0) return null;
         var actor = context.Value.Actor;
+        await using var lease = await AcquireConversationAsync(actor, conversationId, cancellationToken);
+        if (lease is null) return null;
         var conversation = await OwnedConversationAsync(actor, conversationId, true, cancellationToken);
         if (conversation is null) return null;
         take = Math.Clamp(take, 1, 100);
@@ -144,6 +178,8 @@ internal sealed class ChatEngine(
         var context = await RequireContextAsync(cancellationToken);
         if (context is null) return new ChatMutationResult(null, Forbidden: true);
         var actor = context.Value.Actor;
+        await using var lease = await AcquireConversationAsync(actor, conversationId, cancellationToken);
+        if (lease is null) return new ChatMutationResult(null, Forbidden: true);
         var conversation = await OwnedConversationAsync(actor, conversationId, false, cancellationToken);
         if (conversation is null) return new ChatMutationResult(null, Forbidden: true);
         var message = await db.ChatMessages.SingleOrDefaultAsync(x =>
@@ -164,6 +200,8 @@ internal sealed class ChatEngine(
         var context = await RequireContextAsync(cancellationToken);
         if (context is null) return new ChatMutationResult(null, Forbidden: true);
         var actor = context.Value.Actor;
+        await using var lease = await AcquireConversationAsync(actor, conversationId, cancellationToken);
+        if (lease is null) return new ChatMutationResult(null, Forbidden: true);
         var conversation = await OwnedConversationAsync(actor, conversationId, false, cancellationToken);
         if (conversation is null) return new ChatMutationResult(null, Forbidden: true);
         var message = await db.ChatMessages.SingleOrDefaultAsync(x =>
@@ -188,6 +226,8 @@ internal sealed class ChatEngine(
             var context = await RequireContextAsync(cancellationToken);
             if (context is null) return new ChatSendResult(null, Forbidden: true);
             var (actor, directory, policy) = context.Value;
+            await using var lease = await AcquireConversationAsync(actor, conversationId, cancellationToken);
+            if (lease is null) return new(null, Forbidden: true);
             var authorized = await AuthorizedSendConversationAsync(conversationId, cancellationToken);
             if (authorized is null) return new(null, Forbidden: true);
             var existing = await db.ChatMessages.AsNoTracking().SingleOrDefaultAsync(x =>
@@ -243,6 +283,8 @@ internal sealed class ChatEngine(
         db.ChangeTracker.Clear();
         var finalActor = await RequireActorAsync(cancellationToken);
         if (finalActor is null) return new ChatSendResult(null, Forbidden: true);
+        await using var finalLease = await AcquireConversationAsync(finalActor, conversationId, cancellationToken);
+        if (finalLease is null) return new ChatSendResult(null, Forbidden: true);
         var raced = await db.ChatMessages.AsNoTracking().SingleOrDefaultAsync(x => x.ApplicationId == finalActor.Application.ApplicationId &&
             x.SenderSubjectId == finalActor.SubjectId && x.ClientMessageId == clientMessageId.Trim(), cancellationToken);
         return raced is not null && raced.ConversationId == conversationId && string.Equals(raced.PayloadFingerprint, fingerprint, StringComparison.Ordinal)
@@ -256,6 +298,11 @@ internal sealed class ChatEngine(
         if (context is null) return null;
         var (actor, _, policy) = context.Value;
         var transfer = await db.ChatVoiceTransfers.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.ApplicationId == actor.Application.ApplicationId && x.Id == transferId && x.RecipientSubjectId == actor.SubjectId, cancellationToken);
+        if (transfer is null) return null;
+        await using var lease = await AcquireConversationAsync(actor, transfer.ConversationId, cancellationToken);
+        if (lease is null) return null;
+        transfer = await db.ChatVoiceTransfers.AsNoTracking().SingleOrDefaultAsync(x =>
             x.ApplicationId == actor.Application.ApplicationId && x.Id == transferId && x.RecipientSubjectId == actor.SubjectId, cancellationToken);
         if (transfer is null || !transfer.IsDownloadable(clock.GetUtcNow())) return null;
         if (transfer.MessageId.HasValue && await db.ChatMessages.AsNoTracking().AnyAsync(x =>
@@ -271,6 +318,11 @@ internal sealed class ChatEngine(
     {
         var actor = (await RequireContextAsync(cancellationToken))?.Actor;
         if (actor is null || installationId == Guid.Empty || sha256?.Length != 64 || length <= 0) return false;
+        var candidate = await db.ChatVoiceTransfers.AsNoTracking().SingleOrDefaultAsync(x => x.ApplicationId == actor.Application.ApplicationId &&
+            x.Id == transferId && x.RecipientSubjectId == actor.SubjectId, cancellationToken);
+        if (candidate is null) return false;
+        await using var lease = await AcquireConversationAsync(actor, candidate.ConversationId, cancellationToken);
+        if (lease is null) return false;
         var transfer = await db.ChatVoiceTransfers.SingleOrDefaultAsync(x => x.ApplicationId == actor.Application.ApplicationId &&
             x.Id == transferId && x.RecipientSubjectId == actor.SubjectId, cancellationToken);
         if (transfer is null) return false;
@@ -288,6 +340,8 @@ internal sealed class ChatEngine(
     {
         var actor = (await RequireContextAsync(cancellationToken))?.Actor;
         if (actor is null || sequence < 0) return null;
+        await using var lease = await AcquireConversationAsync(actor, conversationId, cancellationToken);
+        if (lease is null) return null;
         var conversation = await OwnedConversationAsync(actor, conversationId, false, cancellationToken);
         if (conversation is null || sequence > conversation.NextSequence) return null;
         var receipts = db.ChatReceipts.Where(x => x.ApplicationId == actor.Application.ApplicationId &&
@@ -343,6 +397,32 @@ internal sealed class ChatEngine(
         }
         catch { transfer.MarkDeleteFailure("chat_voice_delete_failed"); }
         await db.SaveChangesAsync(cancellationToken);
+    }
+
+    private IChatAccountOperationGate Gate => operationGate ?? new ChatAccountOperationGate(db);
+    private static bool IsNqrb(ChatActor actor) => actor.Application.ApplicationKey == BotGlobalApplications.Nqrb;
+
+    private async Task<IAsyncDisposable?> AcquireConversationAsync(ChatActor actor, Guid conversationId, CancellationToken token)
+    {
+        if (!IsNqrb(actor)) return ChatAccountOperationLease.None;
+        var hint = await OwnedConversationAsync(actor, conversationId, true, token);
+        if (hint is null) return null;
+        var lease = await Gate.AcquireAsync(actor.Application, [hint.FirstSubjectId, hint.SecondSubjectId], token);
+        try
+        {
+            // Never let EF identity resolution return a pre-barrier entity to a mutation.
+            db.ChangeTracker.Clear();
+            var row = await OwnedConversationAsync(actor, conversationId, true, token);
+            var context = await RequireContextAsync(token);
+            if (row is not null && row.FirstSubjectId == hint.FirstSubjectId && row.SecondSubjectId == hint.SecondSubjectId &&
+                context is not null && context.Value.Actor == actor &&
+                await context.Value.Directory.FindBySubjectAsync(actor.Application, row.FirstSubjectId, token) is not null &&
+                await context.Value.Directory.FindBySubjectAsync(actor.Application, row.SecondSubjectId, token) is not null)
+                return lease;
+        }
+        catch { await lease.DisposeAsync(); throw; }
+        await lease.DisposeAsync();
+        return null;
     }
 
     private async Task<ChatConversation?> OwnedConversationAsync(ChatActor actor, Guid id, bool noTracking, CancellationToken token)
@@ -422,12 +502,44 @@ internal sealed class ChatEngine(
     private async Task<ChatActor?> RequireActorAsync(CancellationToken token) =>
         httpContext.HttpContext is null ? null : await actorResolver.ResolveAsync(httpContext.HttpContext.User, token);
 
+    private async Task<bool> BindNqrbOperationAsync(ChatActor actor, ChatParticipant participant, CancellationToken token)
+    {
+        var request = httpContext.HttpContext;
+        if (request is null || participant.SubjectId != actor.SubjectId) return false;
+        if (operationIdentity is { } original && (original.Actor != actor || original.Reference != participant.Reference)) return false;
+        if (actor.Mechanism == ChatActorMechanism.ApplicationSession)
+        {
+            var identities = request.User.Identities.Where(x => x.IsAuthenticated &&
+                x.AuthenticationType == ApplicationIdentityDefaults.Scheme).ToArray();
+            if (identities.Length != 1 || !Guid.TryParse(identities[0].FindFirst(ApplicationIdentityDefaults.MembershipIdClaim)?.Value, out var authenticatedMember) ||
+                !Guid.TryParse(participant.Reference, out var currentMember) || authenticatedMember != currentMember ||
+                identities[0].FindFirst(ApplicationIdentityDefaults.ApplicationKeyClaim)?.Value != actor.Application.ApplicationKey ||
+                identities[0].FindFirst(ClaimTypes.NameIdentifier)?.Value != actor.SubjectId) return false;
+        }
+        else
+        {
+            // Paired HTTP requests have no membership claim. Their immutable installation is
+            // freshly checked through Pairing's existing authoritative recipient contract.
+            // A revoked/replaced installation cannot inherit a later membership's authority.
+            if (actor.InstallationId is not Guid installation ||
+                !(await recipients.ResolveActiveDevicesAsync(new(actor.Application.ApplicationId), actor.SubjectId, token))
+                    .Any(x => x.DeviceId == installation)) return false;
+        }
+        if (request.Items[ChatConnectionCredential.Key(actor.Mechanism)] is ChatConnectionCredential credential &&
+            !await credential.ValidateAsync(services ?? request.RequestServices, token)) return false;
+        operationIdentity ??= (actor, participant.Reference);
+        return true;
+    }
+
     private async Task<(ChatActor Actor, IChatParticipantDirectory Directory, IChatAccessPolicy Policy)?> RequireContextAsync(CancellationToken token)
     {
         var actor = await RequireActorAsync(token);
         if (actor is null) return null;
         var adapters = registry.Resolve(actor.Application.ApplicationKey);
-        return adapters is null || await adapters.Value.Directory.FindBySubjectAsync(actor.Application, actor.SubjectId, token) is null
-            ? null : (actor, adapters.Value.Directory, adapters.Value.Policy);
+        if (adapters is null) return null;
+        var participant = await adapters.Value.Directory.FindBySubjectAsync(actor.Application, actor.SubjectId, token);
+        if (participant is null) return null;
+        if (IsNqrb(actor) && !await BindNqrbOperationAsync(actor, participant, token)) return null;
+        return (actor, adapters.Value.Directory, adapters.Value.Policy);
     }
 }

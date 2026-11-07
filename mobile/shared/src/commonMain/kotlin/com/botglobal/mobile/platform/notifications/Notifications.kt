@@ -145,7 +145,7 @@ class HttpsHostAllowlist(
 }
 
 class SemanticPushEnvelopeParser(
-    private val externalLinks: HttpsHostAllowlist,
+    private val externalLinks: HttpsHostAllowlist? = null,
     private val internalDestination: (String) -> SemanticNotificationDestination.Internal? = { null },
 ) {
     fun parse(message: PushMessage): SemanticNotification? {
@@ -154,7 +154,7 @@ class SemanticPushEnvelopeParser(
         val rawInternal = data["destination"]?.trim()?.takeIf(String::isNotEmpty)
         val rawExternal = data["actionUrl"]?.trim()?.takeIf(String::isNotEmpty)
         val destination = rawInternal?.let(internalDestination)
-            ?: externalLinks.validated(rawExternal)?.let(SemanticNotificationDestination::ExternalHttps)
+            ?: externalLinks?.validated(rawExternal)?.let(SemanticNotificationDestination::ExternalHttps)
         return SemanticNotification(
             id = id,
             type = data["type"]?.trim()?.takeIf(String::isNotEmpty) ?: "general",

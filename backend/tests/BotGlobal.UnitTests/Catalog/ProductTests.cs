@@ -39,6 +39,127 @@ public sealed class ProductTests
     }
 
     [Fact]
+    public void Publish_allows_display_status_to_be_absent_in_both_languages()
+    {
+        var product = Product.Create(Guid.NewGuid(), "without-status", ProductCategory.App);
+        SetLocalization(product, "en", "English");
+        SetLocalization(product, "ar", "Arabic");
+
+        product.Publish(DateTimeOffset.UtcNow);
+
+        Assert.Equal(PublicationStatus.Published, product.PublicationStatus);
+    }
+
+    [Fact]
+    public void Publish_allows_display_status_to_be_present_in_both_languages()
+    {
+        var product = Product.Create(Guid.NewGuid(), "with-status", ProductCategory.App);
+        product.SetLocalization(
+            "en", "English", "English short", "English description", "Available");
+        product.SetLocalization(
+            "ar", "العربية", "وصف مختصر", "الوصف العربي", "متاح");
+
+        product.Publish(DateTimeOffset.UtcNow);
+
+        Assert.Equal(PublicationStatus.Published, product.PublicationStatus);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Publish_rejects_display_status_in_only_one_language(bool englishOnly)
+    {
+        var product = Product.Create(Guid.NewGuid(), "incomplete-status", ProductCategory.App);
+        product.SetLocalization(
+            "en",
+            "English",
+            "English short",
+            "English description",
+            englishOnly ? "Available" : null);
+        product.SetLocalization(
+            "ar",
+            "العربية",
+            "وصف مختصر",
+            "الوصف العربي",
+            englishOnly ? null : "متاح");
+
+        var exception = Assert.Throws<CatalogDomainException>(() =>
+            product.Publish(DateTimeOffset.UtcNow));
+
+        Assert.Contains("display status", exception.Message);
+        Assert.Equal(PublicationStatus.Draft, product.PublicationStatus);
+        Assert.Null(product.PublishedAtUtc);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Publish_requires_matching_localized_collection_counts(bool platforms)
+    {
+        var product = Product.Create(Guid.NewGuid(), "mismatched-lists", ProductCategory.App);
+        product.SetLocalization(
+            "en",
+            "English",
+            "English short",
+            "English description",
+            platforms: platforms ? ["Web"] : [],
+            technologies: platforms ? [] : ["Angular"]);
+        SetLocalization(product, "ar", "Arabic");
+
+        var exception = Assert.Throws<CatalogDomainException>(() =>
+            product.Publish(DateTimeOffset.UtcNow));
+
+        Assert.Contains(platforms ? "platforms" : "technologies", exception.Message);
+        Assert.Equal(PublicationStatus.Draft, product.PublicationStatus);
+    }
+
+    [Fact]
+    public void Publish_requires_bilingual_optional_link_labels()
+    {
+        var product = Product.Create(Guid.NewGuid(), "incomplete-link-label", ProductCategory.App);
+        SetLocalization(product, "en", "English");
+        SetLocalization(product, "ar", "Arabic");
+        product.ReplaceLinks([
+            new ProductLink(
+                Guid.NewGuid(),
+                product.Id,
+                ProductLinkType.Website,
+                "https://example.com",
+                0,
+                labelEn: "Website")
+        ]);
+
+        var exception = Assert.Throws<CatalogDomainException>(() =>
+            product.Publish(DateTimeOffset.UtcNow));
+
+        Assert.Contains("link label", exception.Message);
+        Assert.Equal(PublicationStatus.Draft, product.PublicationStatus);
+    }
+
+    [Fact]
+    public void Publish_requires_bilingual_optional_media_alt_text()
+    {
+        var product = Product.Create(Guid.NewGuid(), "incomplete-media-alt", ProductCategory.App);
+        SetLocalization(product, "en", "English");
+        SetLocalization(product, "ar", "Arabic");
+        product.AddMedia(new ProductMedia(
+            Guid.NewGuid(),
+            product.Id,
+            ProductMediaKind.Hero,
+            "assets",
+            "catalog/hero.png",
+            "image/png",
+            0,
+            altTextAr: "الصورة الرئيسية"));
+
+        var exception = Assert.Throws<CatalogDomainException>(() =>
+            product.Publish(DateTimeOffset.UtcNow));
+
+        Assert.Contains("media alt text", exception.Message);
+        Assert.Equal(PublicationStatus.Draft, product.PublicationStatus);
+    }
+
+    [Fact]
     public void Category_and_slug_are_immutable_after_first_publication()
     {
         var product = PublishedProduct();

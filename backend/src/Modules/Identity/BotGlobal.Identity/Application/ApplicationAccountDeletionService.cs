@@ -174,7 +174,8 @@ internal sealed class ApplicationAccountDeletionProcessor(
                     operation.GlobalUserId,
                     operation.SubjectId,
                     operation.ApplicationKey),
-                operation.MobileDeviceIds());
+                operation.MobileDeviceIds(),
+                new ApplicationAccountDeletionAttempt(operation.Id, leaseId));
             foreach (var handler in orderedHandlers)
             {
                 await handler.DeleteAsync(scope, cancellationToken);
@@ -324,4 +325,34 @@ internal sealed class ApplicationMembershipActivityReader(IdentityDbContext dbCo
                     && membership.SubjectId == subjectId
                     && membership.IsActive,
                 cancellationToken);
+}
+
+// Read-only capability: never infer deletion authority from an inactive/missing lookup.
+internal sealed class ApplicationAccountDeletionAuthorityReader(IdentityDbContext db, TimeProvider clock)
+    : IApplicationAccountDeletionAuthorityReader
+{
+    public async Task<bool> IsCurrentPendingAsync(ApplicationAccountDeletionIdentity identity,
+        ApplicationAccountDeletionAttempt attempt, CancellationToken cancellationToken)
+    {
+        if (identity.MembershipId == Guid.Empty || identity.GlobalUserId == Guid.Empty ||
+            attempt.OperationId == Guid.Empty || attempt.ProcessorLeaseId == Guid.Empty) return false;
+        // One fresh SQL statement; projection avoids a previously tracked operation or membership.
+        var state = await (from request in db.AccountDeletionRequests.AsNoTracking()
+            join membership in db.ApplicationMemberships.AsNoTracking() on request.MembershipId equals membership.Id
+            where request.Id == attempt.OperationId
+            select new { RequestMembership = request.MembershipId, request.GlobalUserId,
+                request.ApplicationKey, request.SubjectId, request.ProcessorLeaseId,
+                request.ProcessorLeaseExpiresAtUtc, request.AccessRevokedAtUtc,
+                MemberUser = membership.GlobalUserId, MemberApp = membership.ApplicationKey,
+                MemberSubject = membership.SubjectId, membership.IsActive, membership.IsGuest })
+            .SingleOrDefaultAsync(cancellationToken);
+        return state is not null && state.RequestMembership == identity.MembershipId &&
+            state.GlobalUserId == identity.GlobalUserId && state.MemberUser == identity.GlobalUserId &&
+            string.Equals(state.ApplicationKey, identity.ApplicationKey, StringComparison.Ordinal) &&
+            string.Equals(state.MemberApp, identity.ApplicationKey, StringComparison.Ordinal) &&
+            string.Equals(state.SubjectId, identity.SubjectId, StringComparison.Ordinal) &&
+            string.Equals(state.MemberSubject, identity.SubjectId, StringComparison.Ordinal) &&
+            !state.IsActive && !state.IsGuest && state.AccessRevokedAtUtc.HasValue &&
+            state.ProcessorLeaseId == attempt.ProcessorLeaseId && state.ProcessorLeaseExpiresAtUtc > clock.GetUtcNow();
+    }
 }

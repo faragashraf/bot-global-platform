@@ -27,6 +27,15 @@ namespace BotGlobal.UnitTests.Identity;
 public sealed class ApplicationAccountDeletionTests
 {
     [Fact]
+    public void Existing_two_argument_scope_constructor_is_retained_without_fabricated_attempt()
+    {
+        Assert.NotNull(typeof(ApplicationAccountDeletionScope).GetConstructor([
+            typeof(ApplicationAccountDeletionIdentity), typeof(IReadOnlyCollection<Guid>)]));
+        var identity = new ApplicationAccountDeletionIdentity(Guid.NewGuid(), Guid.NewGuid(), "opaque", BotGlobalApplications.Nqrb);
+        Assert.Null(new ApplicationAccountDeletionScope(identity, []).Attempt);
+    }
+
+    [Fact]
     public void Endpoint_is_authenticated_rate_limited_and_accepts_no_target_identifier()
     {
         var builder = WebApplication.CreateBuilder();

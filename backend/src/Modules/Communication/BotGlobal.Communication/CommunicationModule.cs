@@ -1,4 +1,5 @@
 using BotGlobal.Communication.Application.MobileNotifications.Fcm;
+using BotGlobal.Communication.Application.MobileNotifications.Voip;
 using BotGlobal.Communication.Application.MobileNotifications.Push;
 using BotGlobal.Contracts.Mobile;
 using BotGlobal.Communication.Application.MobileNotifications;
@@ -82,6 +83,9 @@ public static class CommunicationModule
         services.AddScoped<IChatEngine, ChatEngine>();
         services.AddSingleton<IChatVoiceStorage, PrivateChatVoiceStorage>();
         services.AddScoped<ChatDispatchProcessor>();
+        services.TryAddScoped<IChatAccountOperationGate, ChatAccountOperationGate>();
+        services.TryAddScoped<NqrbChatAccountDataEraser>();
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<IApplicationAccountDeletionHandler, NqrbChatAccountDeletionHandler>());
         services.AddSingleton<ChatConnectionRegistry>();
         services.AddScoped<ChatVoiceSweeper>();
         if (chatRuntime.WorkersEnabled) {
@@ -154,7 +158,20 @@ public static class CommunicationModule
         services.AddScoped<
             IMobileNotificationService,
             MobileNotificationService>();
-        services.AddScoped<IIncomingCallNotificationDispatcher, IncomingCallNotificationDispatcher>();
+        services.AddScoped<IncomingCallNotificationDispatcher>();
+        services.AddScoped<IIncomingCallNotificationDispatcher, NqrbIncomingCallDispatch>();
+        services.AddOptions<NqrbApnsVoipOptions>().Configure(options =>
+        {
+            try { configuration.GetSection(NqrbApnsVoipOptions.SectionName).Bind(options); }
+            catch { options.Enabled = false; } // Misconfiguration isolates this optional route.
+        });
+        services.TryAddSingleton<NqrbApnsSigningKey>(); // Empty until explicitly provisioned later.
+        services.TryAddSingleton<INqrbApnsTokenSigner, NqrbApnsTokenSigner>();
+        services.TryAddSingleton<NqrbApnsTransport>();
+        services.TryAddSingleton<NqrbVoipDispatchCapacity>();
+        services.TryAddSingleton<NqrbApnsVoipSender>();
+        services.TryAddSingleton<NqrbVoipDispatchCoordinator>();
+        services.Replace(ServiceDescriptor.Singleton<INqrbVoipDeliveryReadiness, NqrbVoipDeliveryReadiness>());
 
         services.AddSingleton<
             IMobileNotificationConnectionRegistry,

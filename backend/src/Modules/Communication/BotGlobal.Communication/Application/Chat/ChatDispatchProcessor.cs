@@ -18,7 +18,8 @@ namespace BotGlobal.Communication.Application.Chat;
 internal sealed class ChatDispatchProcessor(
     CommunicationDbContext db, ChatPolicyRegistry registry,
     IMobileRecipientResolver recipients, IMobilePushDestinationResolver destinations, IApplicationPushNotificationDispatcher push,
-    ChatConnectionRegistry connections, IHubContext<ChatHub> hub, IServiceProvider services, TimeProvider clock)
+    ChatConnectionRegistry connections, IHubContext<ChatHub> hub, IServiceProvider services, TimeProvider clock,
+    IChatAccountOperationGate? operationGate = null)
 {
     internal enum RouteOutcome { InFlight, Accepted, Retry, Permanent, Unknown }
 
@@ -40,12 +41,16 @@ internal sealed class ChatDispatchProcessor(
                         .SetProperty(x => x.NextAttemptAtUtc, now.AddMinutes(2)), token);
                 if (claimed == 0) continue;
                 db.ChangeTracker.Clear();
-                var dispatch = await db.ChatDispatches.SingleAsync(x => x.Id == id && x.LeaseId == lease, token);
+                var dispatch = await db.ChatDispatches.SingleOrDefaultAsync(x => x.Id == id && x.LeaseId == lease, token);
+                if (dispatch is null) continue;
                 try { await SendAsync(dispatch, lease, token); }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
                 catch (DbUpdateConcurrencyException) { db.ChangeTracker.Clear(); }
                 catch (Exception)
                 {
+                    db.ChangeTracker.Clear();
+                    dispatch = await db.ChatDispatches.SingleOrDefaultAsync(x => x.Id == id && x.LeaseId == lease, token);
+                    if (dispatch is null) continue;
                     dispatch.Retry(clock.GetUtcNow().AddSeconds(30), "chat_dispatch_recover");
                     if (dispatch.AttemptCount >= 5) dispatch.Terminal("chat_dispatch_retry_exhausted");
                     await db.SaveChangesAsync(token);
@@ -56,11 +61,29 @@ internal sealed class ChatDispatchProcessor(
 
     private async Task SendAsync(ChatDispatch dispatch, Guid lease, CancellationToken token)
     {
-        var message = await db.ChatMessages.AsNoTracking().SingleAsync(x => x.ApplicationId == dispatch.ApplicationId && x.Id == dispatch.MessageId, token);
-        var conversation = await db.ChatConversations.AsNoTracking().SingleAsync(x => x.ApplicationId == dispatch.ApplicationId && x.Id == message.ConversationId, token);
+        var message = await db.ChatMessages.AsNoTracking().SingleOrDefaultAsync(x => x.ApplicationId == dispatch.ApplicationId && x.Id == dispatch.MessageId, token);
+        if (message is null) return;
+        var conversation = await db.ChatConversations.AsNoTracking().SingleOrDefaultAsync(x => x.ApplicationId == dispatch.ApplicationId && x.Id == message.ConversationId, token);
+        if (conversation is null) return;
         var key = await registry.ResolveByApplicationIdAsync(dispatch.ApplicationId, token);
         var adapters = key is null ? null : registry.Resolve(key);
         var application = new ChatApplication(dispatch.ApplicationId, key ?? "");
+        await using var accountLease = await (operationGate ?? new ChatAccountOperationGate(db)).AcquireAsync(
+            application, [conversation.FirstSubjectId, conversation.SecondSubjectId], token);
+        if (key == BotGlobalApplications.Nqrb)
+        {
+            var id = dispatch.Id;
+            db.ChangeTracker.Clear();
+            var current = await db.ChatDispatches.SingleOrDefaultAsync(x => x.Id == id && x.LeaseId == lease, token);
+            if (current is null) return;
+            dispatch = current;
+            message = await db.ChatMessages.AsNoTracking().SingleOrDefaultAsync(x => x.ApplicationId == dispatch.ApplicationId && x.Id == dispatch.MessageId, token);
+            if (message is null) return;
+            var currentConversation = await db.ChatConversations.AsNoTracking().SingleOrDefaultAsync(x => x.ApplicationId == dispatch.ApplicationId && x.Id == message.ConversationId, token);
+            if (currentConversation is null || currentConversation.FirstSubjectId != conversation.FirstSubjectId ||
+                currentConversation.SecondSubjectId != conversation.SecondSubjectId) return;
+            conversation = currentConversation;
+        }
         var first = adapters is null ? null : await adapters.Value.Directory.FindBySubjectAsync(application, conversation.FirstSubjectId, token);
         var second = adapters is null ? null : await adapters.Value.Directory.FindBySubjectAsync(application, conversation.SecondSubjectId, token);
         if (adapters is null || first is null || second is null || await adapters.Value.Policy.IsBidirectionallyBlockedAsync(application, first, second, token))
@@ -83,6 +106,14 @@ internal sealed class ChatDispatchProcessor(
             if (routes.TryGetValue(device.DeviceId, out var outcome) && outcome != RouteOutcome.Retry) continue;
             var destination = await destinations.ResolveActiveAsync(app, device.DeviceId, PushProviderNames.FirebaseCloudMessaging, token);
             if (destination is null) { routes[device.DeviceId] = RouteOutcome.Retry; continue; }
+            if (key == BotGlobalApplications.Nqrb)
+            {
+                first = await adapters.Value.Directory.FindBySubjectAsync(application, conversation.FirstSubjectId, token);
+                second = await adapters.Value.Directory.FindBySubjectAsync(application, conversation.SecondSubjectId, token);
+                if (first is null || second is null || await adapters.Value.Policy.IsBidirectionallyBlockedAsync(application, first, second, token))
+                { dispatch.Terminal("chat_delivery_forbidden"); await db.SaveChangesAsync(token); return; }
+                sender = StringComparer.Ordinal.Equals(message.SenderSubjectId, first.SubjectId) ? first : second;
+            }
             var now = clock.GetUtcNow();
             if (await db.ChatDispatches.Where(x => x.Id == dispatch.Id && x.LeaseId == lease && x.NextAttemptAtUtc > now)
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.NextAttemptAtUtc, now.AddMinutes(2)), token) == 0) return;

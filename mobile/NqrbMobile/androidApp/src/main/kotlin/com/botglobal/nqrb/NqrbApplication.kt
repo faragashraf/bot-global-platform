@@ -17,6 +17,9 @@ import com.botglobal.nqrb.app.data.NqrbCallingDirectoryApi
 import com.botglobal.nqrb.app.data.NqrbContactBookApi
 import com.botglobal.nqrb.app.data.createNqrbHttpClient
 import com.botglobal.nqrb.calling.NqrbCallRuntime
+import com.botglobal.nqrb.calling.AndroidIncomingPrivateTicketStore
+import com.botglobal.nqrb.calling.AndroidIncomingSessionVault
+import com.botglobal.nqrb.calling.incomingPrincipal
 import com.botglobal.nqrb.calling.AndroidNqrbGeneralNotificationPresenter
 import com.botglobal.nqrb.calling.NqrbPushMessageHandler
 import com.botglobal.nqrb.calling.NqrbChatPushSynchronizer
@@ -51,6 +54,16 @@ import com.botglobal.mobile.platform.voice.AndroidAudioRouteOwnership
 import android.os.Build
 
 class NqrbApplication : Application(), FirebaseMessagingRuntimeOwner {
+    internal lateinit var incomingTickets: AndroidIncomingPrivateTicketStore
+        private set
+    internal lateinit var incomingIdentityGateway: com.botglobal.mobile.platform.identity.FederatedIdentityGateway
+        private set
+    internal lateinit var incomingAccountProfile: com.botglobal.nqrb.app.data.NqrbAccountProfileGateway
+        private set
+    internal lateinit var incomingAvailability: com.botglobal.nqrb.app.data.NqrbSessionAvailabilitySource
+        private set
+    internal lateinit var incomingCallReadiness: com.botglobal.nqrb.calling.AndroidIncomingCallReadiness
+        private set
     lateinit var callRuntime: NqrbCallRuntime
         private set
     lateinit var audioRouteOwnership: AndroidAudioRouteOwnership
@@ -62,6 +75,8 @@ class NqrbApplication : Application(), FirebaseMessagingRuntimeOwner {
     lateinit var callingDirectoryApi: NqrbCallingDirectoryApi
         private set
     lateinit var contactBookApi: NqrbContactBookApi
+        private set
+    lateinit var homeCallActivity: com.botglobal.nqrb.app.state.NqrbHomeCallActivity
         private set
     lateinit var callActivity: CallActivityController
         private set
@@ -85,8 +100,26 @@ class NqrbApplication : Application(), FirebaseMessagingRuntimeOwner {
     override fun onCreate() {
         super.onCreate()
         sessionVault = AndroidSecureSessionVault(this, "nqrb")
-        identityApi = NqrbIdentityApi(createNqrbHttpClient(), BuildConfig.API_BASE_URL, sessionVault) {
+        incomingTickets = AndroidIncomingPrivateTicketStore(this)
+        com.botglobal.nqrb.calling.NqrbIncomingCallNotification.initialize(this)
+        incomingTickets.onRevoked = { com.botglobal.nqrb.calling.NqrbIncomingCallNotification.revoke(this) }
+        val incomingVault = AndroidIncomingSessionVault(sessionVault, incomingTickets, ::incomingPrincipal)
+        identityApi = NqrbIdentityApi(createNqrbHttpClient(), BuildConfig.API_BASE_URL, incomingVault) {
             Log.w("NqrbIdentity", it)
+        }
+        incomingIdentityGateway = incomingVault.gateway(identityApi)
+        val callingVault = com.botglobal.nqrb.calling.AndroidIncomingCallingVault(sessionVault, incomingTickets, ::incomingPrincipal)
+        incomingCallReadiness = com.botglobal.nqrb.calling.AndroidIncomingCallReadiness(incomingIdentityGateway, callingVault) {
+            com.botglobal.mobile.platform.update.UpdatePolicyEngine.decide(
+                identityApi.versionPolicy(BuildConfig.VERSION_NAME, "android"),
+            ).mode != com.botglobal.mobile.platform.update.UpdateMode.Required
+        }
+        incomingAccountProfile = com.botglobal.nqrb.app.data.NqrbAccountProfileGateway { session ->
+            incomingVault.observe { identityApi.load(session) }
+        }
+        incomingAvailability = object : com.botglobal.nqrb.app.data.NqrbSessionAvailabilitySource {
+            override val availability get() = identityApi.availability
+            override suspend fun refreshAuthority() = incomingIdentityGateway.restore()
         }
         accountDeletionApi = NqrbAccountDeletionApi(
             createNqrbHttpClient(),
@@ -122,8 +155,10 @@ class NqrbApplication : Application(), FirebaseMessagingRuntimeOwner {
         )
         val pendingCallUsageStore = AndroidPendingCallUsageStore(this)
         notificationInbox = AndroidPreferenceNotificationInbox(this, "nqrb_notifications")
+        val callActivityApi = NqrbCallActivityApi(createNqrbHttpClient(), BuildConfig.API_BASE_URL, sessionVault)
+        homeCallActivity = com.botglobal.nqrb.app.state.NqrbHomeCallActivity(callActivityApi)
         callActivity = CallActivityController(
-            NqrbCallActivityApi(createNqrbHttpClient(), BuildConfig.API_BASE_URL, sessionVault),
+            callActivityApi,
             pendingCallUsageStore,
         )
         val deviceCredentialVault = AndroidSecureMobileDeviceCredentialVault(this, "nqrb")
@@ -142,18 +177,15 @@ class NqrbApplication : Application(), FirebaseMessagingRuntimeOwner {
         callRuntime = NqrbCallRuntime(
             application = this,
             apiBaseUrl = BuildConfig.API_BASE_URL,
-            sessionVault = sessionVault,
+            sessionVault = callingVault,
             restoreSession = {
-                val stored = (identityApi.availability.value as? com.botglobal.nqrb.app.data.NqrbSessionAvailability.Online)?.session
-                    ?: sessionVault.restore()
-                when {
-                    stored == null -> runCatching { identityApi.restore() != null }.getOrDefault(false)
-                    stored.accessExpired() -> runCatching { identityApi.restore() != null }.getOrDefault(false)
-                    stored.accessExpiresSoon() -> {
-                        val refreshed = runCatching { identityApi.restore() }.getOrNull()
-                        refreshed != null || sessionVault.restore()?.accessExpired() == false
-                    }
-                    else -> true
+                // Online and raw disk state cannot bypass a persisted revocation tombstone.
+                val revision = incomingTickets.revision()
+                if (revision.binding == com.botglobal.nqrb.calling.AndroidIncomingBinding.Revoked) false
+                else {
+                    val stored = callingVault.restore()
+                    if (stored != null && !stored.accessExpiresSoon()) true
+                    else incomingCallReadiness.session() != null && callingVault.restore()?.accessExpired() == false
                 }
             },
         )
@@ -210,6 +242,7 @@ class NqrbApplication : Application(), FirebaseMessagingRuntimeOwner {
             messageDeliveryPolicy = FirebaseMessageDeliveryPolicy(blockOnMessage = true),
         )
         localAccountDataCleaner = NqrbLocalAccountDataCleaner {
+            incomingTickets.revoke()
             runCatching { presenceRuntime.controller.clear() }
             runCatching { callRuntime.session.clearForAccountChange() }
             runCatching { sessionVault.clear() }

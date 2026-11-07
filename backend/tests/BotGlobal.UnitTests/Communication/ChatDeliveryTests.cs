@@ -18,6 +18,20 @@ namespace BotGlobal.UnitTests.Communication;
 public sealed class ChatDeliveryTests
 {
     [Fact]
+    public void Account_invalidation_removes_exact_subject_application_only_and_is_idempotent()
+    {
+        var app = new ChatApplication(Guid.NewGuid(), BotGlobalApplications.Nqrb);
+        var actor = new ChatActor(app, "opaque:Subject", ChatActorMechanism.ApplicationSession);
+        var registry = new ChatConnectionRegistry(); var removed = new List<string>();
+        foreach (var (id, value) in new[] { ("target", actor), ("case", actor with { SubjectId = "opaque:subject" }),
+            ("other-app", actor with { Application = new(Guid.NewGuid(), "other") }), ("peer", actor with { SubjectId = "peer" }) })
+            registry.Add(id, value, new(), new((_, _) => Task.FromResult(true)), () => removed.Add(id));
+        registry.Invalidate(app, actor.SubjectId); registry.Invalidate(app, actor.SubjectId);
+        Assert.Equal(["target"], removed);
+        registry.Invalidate(app, "peer"); Assert.Equal(["target", "peer"], removed);
+    }
+
+    [Fact]
     public async Task RevokedAndExpiredSocketGetsNoHintWhileValidSameSubjectDoes()
     {
         var actor = new ChatActor(new(Guid.NewGuid(), "test-app"), "staff:recipient", ChatActorMechanism.ApplicationSession);

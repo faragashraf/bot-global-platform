@@ -1,10 +1,8 @@
 package com.enpo.connect.app.notifications
 
 import com.botglobal.mobile.platform.notifications.PushMessage
-import com.botglobal.mobile.platform.notifications.SemanticNotificationDestination
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertIs
 import kotlin.test.assertNull
 
 class EnpoNotificationContractTests {
@@ -37,32 +35,23 @@ class EnpoNotificationContractTests {
     }
 
     @Test
-    fun validEnpoHttpsActionIsAcceptedAndUnsafeActionsAreDropped() {
-        val valid = parse("https://botglobalservice.com/backend/connect/action?id=1")
-        val http = parse("http://botglobalservice.com/backend/connect/action")
-        val missingPrefix = parse("https://botglobalservice.com/connect/action")
-        val deceptive = parse("https://botglobalservice.com.evil.invalid/backend/action")
-        val traversal = parse("https://botglobalservice.com/backend/../connect/action")
-
-        assertIs<SemanticNotificationDestination.ExternalHttps>(valid.destination)
-        assertNull(http.destination)
-        assertNull(missingPrefix.destination)
-        assertNull(deceptive.destination)
-        assertNull(traversal.destination)
-        assertEquals(
-            "https://botglobalservice.com/backend/connect/action?id=1",
-            EnpoNotificationContract.validatedActionUrl("https://botglobalservice.com/backend/connect/action?id=1"),
-        )
-        assertNull(EnpoNotificationContract.validatedActionUrl("https://bgapi.challengershoes.com/connect/action?id=1"))
+    fun notificationDestinationsAreAlwaysDiscarded() {
+        assertNull(parse(actionUrl = "https://botglobalservice.com/backend/connect/action?id=1").destination)
+        assertNull(parse(destination = "notifications").destination)
+        assertNull(parse(actionUrl = "https://example.invalid/internal", destination = "internal").destination)
     }
 
-    private fun parse(actionUrl: String) = EnpoNotificationContract.parser().parse(
+    private fun parse(
+        actionUrl: String? = null,
+        destination: String? = null,
+    ) = EnpoNotificationContract.parser().parse(
         PushMessage(
             messageId = null,
-            data = mapOf(
-                "notificationId" to "01234567-89ab-cdef-0123-456789abcdef",
-                "actionUrl" to actionUrl,
-            ),
+            data = buildMap {
+                put("notificationId", "01234567-89ab-cdef-0123-456789abcdef")
+                actionUrl?.let { put("actionUrl", it) }
+                destination?.let { put("destination", it) }
+            },
             sentAtEpochMilliseconds = 0,
             timeToLiveSeconds = 60,
         ),

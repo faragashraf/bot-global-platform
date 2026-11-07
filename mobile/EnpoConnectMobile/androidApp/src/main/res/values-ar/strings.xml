@@ -1,0 +1,4 @@
+<resources>
+    <string name="notification_channel_description">إشعارات ENPO Connect</string>
+    <string name="scanner_close">إغلاق الماسح</string>
+</resources>

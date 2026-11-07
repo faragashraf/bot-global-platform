@@ -5,7 +5,7 @@
         {{ 'auth.management.catalogWorkspace.eyebrow' | translate }}
       </span>
 
-      <h1 id="catalog-management-title">
+      <h1 id="catalog-management-title" tabindex="-1">
         {{ 'auth.management.catalogWorkspace.title' | translate }}
       </h1>
 
@@ -27,12 +27,85 @@
     </div>
   </header>
 
-  @if (saved(); as savedState) {
-    <div class="catalog-management__success" role="status">
-      <i class="pi pi-check-circle" aria-hidden="true"></i>
-      {{ ('auth.management.catalogWorkspace.success.' + savedState) | translate }}
-    </div>
+  <ng-template #feedback>
+    @if (success(); as successState) {
+      <div class="catalog-management__success" role="status">
+        <i class="pi pi-check-circle" aria-hidden="true"></i>
+        {{ ('auth.management.catalogWorkspace.success.' + successState) | translate }}
+      </div>
+    }
+
+    @if (lifecycleError(); as lifecycleErrorKey) {
+      <div class="catalog-management__lifecycle-error" role="alert">
+        <i class="pi pi-exclamation-circle" aria-hidden="true"></i>
+        <span>{{ lifecycleErrorKey | translate }}</span>
+      </div>
+    }
+  </ng-template>
+  @if (!feedbackInRow()) {
+    <ng-container [ngTemplateOutlet]="feedback" />
   }
+
+  <dialog #confirmationDialog class="catalog-confirmation"
+    aria-labelledby="catalog-confirmation-title" aria-describedby="catalog-confirmation-description"
+    (cancel)="$event.preventDefault(); cancelLifecycle()">
+    @if (lifecycleConfirmation(); as confirmation) {
+      <i
+        class="pi"
+        [class.pi-send]="confirmation.action === 'publish'"
+        [class.pi-box]="confirmation.action === 'archive'"
+        aria-hidden="true"
+      ></i>
+
+      <div>
+        <h2 id="catalog-confirmation-title">
+          {{
+            ('auth.management.catalogWorkspace.lifecycle.confirm.'
+              + confirmation.action + 'Title') | translate
+          }}
+        </h2>
+        <p id="catalog-confirmation-description">
+          {{
+            ('auth.management.catalogWorkspace.lifecycle.confirm.'
+              + confirmation.action + 'Description')
+              | translate: { product: displayName(confirmation.product) }
+          }}
+        </p>
+      </div>
+
+      <div class="catalog-confirmation__actions">
+        <button
+          type="button"
+          class="secondary"
+          [disabled]="lifecyclePending() !== null"
+          (click)="cancelLifecycle()"
+        >
+          {{ 'auth.management.catalogWorkspace.lifecycle.confirm.cancel' | translate }}
+        </button>
+        <button
+          type="button"
+          [class.archive]="confirmation.action === 'archive'"
+          [disabled]="lifecyclePending() !== null"
+          (click)="confirmLifecycle()"
+        >
+          @if (lifecyclePending()) {
+            <i class="pi pi-spin pi-spinner" aria-hidden="true"></i>
+            {{
+              ('auth.management.catalogWorkspace.lifecycle.actions.'
+                + (confirmation.action === 'publish' ? 'publishing' : 'archiving'))
+                | translate
+            }}
+          } @else {
+            {{
+              ('auth.management.catalogWorkspace.lifecycle.confirm.'
+                + (confirmation.action === 'publish' ? 'confirmPublish' : 'confirmArchive'))
+                | translate
+            }}
+          }
+        </button>
+      </div>
+    }
+  </dialog>
 
   <div
     class="catalog-management__summary"
@@ -181,10 +254,10 @@
 
         <tbody>
           @for (product of products(); track product.id) {
-            <tr>
-              <td>
+            <tr [attr.data-product-id]="product.id">
+              <td [attr.data-label]="'auth.management.catalogWorkspace.columns.product' | translate">
                 <div class="catalog-product">
-                  <strong>{{ displayName(product) }}</strong>
+                  <strong tabindex="-1">{{ displayName(product) }}</strong>
                   <span>{{ product.slug }}</span>
                   <small>
                     {{ product.nameEn }}
@@ -193,16 +266,19 @@
                       {{ product.nameAr }}
                     }
                   </small>
+                  @if (product.id === feedbackProductId()) {
+                    <ng-container [ngTemplateOutlet]="feedback" />
+                  }
                 </div>
               </td>
 
-              <td>
+              <td [attr.data-label]="'auth.management.catalogWorkspace.columns.category' | translate">
                 <span class="catalog-chip">
                   {{ categoryKey(product.category) | translate }}
                 </span>
               </td>
 
-              <td>
+              <td [attr.data-label]="'auth.management.catalogWorkspace.columns.status' | translate">
                 <span
                   class="catalog-status"
                   [attr.data-status]="product.publicationStatus"
@@ -211,7 +287,7 @@
                 </span>
               </td>
 
-              <td>
+              <td [attr.data-label]="'auth.management.catalogWorkspace.columns.featured' | translate">
                 @if (product.featured) {
                   <span class="catalog-featured">
                     <i class="pi pi-star-fill" aria-hidden="true"></i>
@@ -224,9 +300,10 @@
                 }
               </td>
 
-              <td>{{ product.sortOrder }}</td>
+              <td [attr.data-label]="'auth.management.catalogWorkspace.columns.order' | translate">{{ product.sortOrder }}</td>
 
-              <td>
+              <td [attr.data-label]="'auth.management.catalogWorkspace.columns.actions' | translate">
+                <div class="catalog-table__actions">
                 @if (product.publicationStatus === 'Draft') {
                   <a
                     class="catalog-table__edit"
@@ -239,14 +316,66 @@
                     <i class="pi pi-pencil" aria-hidden="true"></i>
                     <span>{{ 'auth.management.catalogWorkspace.actions.edit' | translate }}</span>
                   </a>
-                } @else {
+
+                  <button
+                    type="button"
+                    class="catalog-table__lifecycle catalog-table__lifecycle--publish"
+                    [disabled]="lifecyclePending() !== null"
+                    (click)="requestLifecycle(product, 'publish', $event.currentTarget)"
+                  >
+                    <i
+                      class="pi"
+                      [class.pi-spin]="isPending(product, 'publish')"
+                      [class.pi-spinner]="isPending(product, 'publish')"
+                      [class.pi-send]="!isPending(product, 'publish')"
+                      aria-hidden="true"
+                    ></i>
+                    <span>
+                      {{
+                        ('auth.management.catalogWorkspace.lifecycle.actions.'
+                          + (isPending(product, 'publish') ? 'publishing' : 'publish'))
+                          | translate
+                      }}
+                    </span>
+                  </button>
+                } @else if (product.publicationStatus === 'Published') {
                   <span
                     class="catalog-table__edit-unavailable"
                     [attr.aria-label]="'auth.management.catalogWorkspace.actions.editUnavailable' | translate"
                   >
                     <i class="pi pi-lock" aria-hidden="true"></i>
                   </span>
+
+                  <button
+                    type="button"
+                    class="catalog-table__lifecycle catalog-table__lifecycle--archive"
+                    [disabled]="lifecyclePending() !== null"
+                    (click)="requestLifecycle(product, 'archive', $event.currentTarget)"
+                  >
+                    <i
+                      class="pi"
+                      [class.pi-spin]="isPending(product, 'archive')"
+                      [class.pi-spinner]="isPending(product, 'archive')"
+                      [class.pi-box]="!isPending(product, 'archive')"
+                      aria-hidden="true"
+                    ></i>
+                    <span>
+                      {{
+                        ('auth.management.catalogWorkspace.lifecycle.actions.'
+                          + (isPending(product, 'archive') ? 'archiving' : 'archive'))
+                          | translate
+                      }}
+                    </span>
+                  </button>
+                } @else {
+                  <span
+                    class="catalog-table__edit-unavailable"
+                    [attr.aria-label]="'auth.management.catalogWorkspace.lifecycle.actions.unavailable' | translate"
+                  >
+                    <i class="pi pi-lock" aria-hidden="true"></i>
+                  </span>
                 }
+                </div>
               </td>
             </tr>
           }

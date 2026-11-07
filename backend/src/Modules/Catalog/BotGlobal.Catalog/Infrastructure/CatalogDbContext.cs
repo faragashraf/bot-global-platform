@@ -14,9 +14,13 @@ public sealed class CatalogDbContext(DbContextOptions<CatalogDbContext> options)
     public DbSet<ProductLink> ProductLinks => Set<ProductLink>();
     public DbSet<ProductRelease> ProductReleases => Set<ProductRelease>();
 
+    internal CatalogDbContext CreateCommandContext() => new(options);
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.HasDefaultSchema(Schema);
         modelBuilder.ApplyConfigurationsFromAssembly(typeof(CatalogDbContext).Assembly);
+        if (Database.IsNpgsql())
+            PostgreSqlCatalogModel.Configure(modelBuilder);
     }
 }

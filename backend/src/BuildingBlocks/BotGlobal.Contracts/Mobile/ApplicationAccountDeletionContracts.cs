@@ -6,14 +6,27 @@ public sealed record ApplicationAccountDeletionIdentity(
     string SubjectId,
     string ApplicationKey);
 
+public sealed record ApplicationAccountDeletionAttempt(Guid OperationId, Guid ProcessorLeaseId);
+
+public interface IApplicationAccountDeletionAuthorityReader
+{
+    Task<bool> IsCurrentPendingAsync(ApplicationAccountDeletionIdentity identity,
+        ApplicationAccountDeletionAttempt attempt, CancellationToken cancellationToken);
+}
+
 public sealed class ApplicationAccountDeletionScope
 {
     private readonly HashSet<Guid> mobileDeviceIds;
 
     public ApplicationAccountDeletionScope(
         ApplicationAccountDeletionIdentity identity,
-        IReadOnlyCollection<Guid> mobileDeviceIds)
+        IReadOnlyCollection<Guid> mobileDeviceIds) : this(identity, mobileDeviceIds, null) { }
+
+    public ApplicationAccountDeletionScope(
+        ApplicationAccountDeletionIdentity identity, IReadOnlyCollection<Guid> mobileDeviceIds,
+        ApplicationAccountDeletionAttempt? attempt)
     {
+        Attempt = attempt;
         Identity = identity;
         this.mobileDeviceIds = mobileDeviceIds
             .Where(value => value != Guid.Empty)
@@ -21,6 +34,8 @@ public sealed class ApplicationAccountDeletionScope
     }
 
     public ApplicationAccountDeletionIdentity Identity { get; }
+
+    public ApplicationAccountDeletionAttempt? Attempt { get; }
 
     public IReadOnlyCollection<Guid> MobileDeviceIds => mobileDeviceIds;
 

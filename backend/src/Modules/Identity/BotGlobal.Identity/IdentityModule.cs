@@ -80,6 +80,7 @@ public static class IdentityModule
         services.TryAddSingleton(TimeProvider.System);
         services.AddScoped<IMobileApplicationTokenService, MobileApplicationTokenService>();
         services.AddScoped<IMobileApplicationSessionAuthenticator, MobileApplicationSessionAuthenticator>();
+        services.AddScoped<INqrbVoipSessionEligibility, NqrbVoipSessionEligibility>();
         services.AddScoped<IMobileIdentityService, MobileIdentityService>();
         services.AddScoped<IMobileIdentityProfileReader, MobileIdentityProfileReader>();
         services.AddScoped<IMobileIdentityProfileService, MobileIdentityProfileService>();
@@ -100,6 +101,7 @@ public static class IdentityModule
         services.AddScoped<IApplicationAccountDeletionService, ApplicationAccountDeletionService>();
         services.AddScoped<IPublicNqrbAccountDeletionService, PublicNqrbAccountDeletionService>();
         services.AddScoped<IApplicationMembershipActivityReader, ApplicationMembershipActivityReader>();
+        services.AddScoped<IApplicationAccountDeletionAuthorityReader, ApplicationAccountDeletionAuthorityReader>();
         services.AddScoped<IPresenceSessionDirectory, PresenceSessionAdapter>();
         services.AddScoped<ApplicationAccountDeletionProcessor>();
         if (!BotGlobalDatabaseOptions.IsCanaryEnsureCreatedEnabled(configuration))

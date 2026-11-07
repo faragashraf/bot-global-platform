@@ -44,46 +44,51 @@ object NqrbSpacing {
     val Xl = 32.dp
 }
 
-object NqrbLayout { val ThreadMaxWidth = 720.dp }
+object NqrbLayout {
+    val ThreadMaxWidth = 720.dp
+    val ContentMaxWidth = 880.dp
+    val ExpandedWidth = 840.dp
+    val ControlMin = 48.dp
+}
 
 private val LightTokens = NqrbColors(
-    background = Color(0xFFF8F9FD),
-    backgroundGlow = Color(0xFFE7ECFF),
+    background = Color(0xFFF8F9FF),
+    backgroundGlow = Color(0xFFEBEFFF),
     surface = Color(0xFFFFFFFF),
     elevatedSurface = Color(0xFFF0F3FF),
-    textPrimary = Color(0xFF182033),
-    textSecondary = Color(0xFF526079),
+    textPrimary = Color(0xFF19233E),
+    textSecondary = Color(0xFF5E687D),
     disabledContent = Color(0xFF8C95A6),
-    border = Color(0xFFDDE3F2),
+    border = Color(0xFFE1E5EF),
     controlOutline = Color(0xFF73809A),
-    accent = Color(0xFF3D5BD8),
-    accentSoft = Color(0xFFE7ECFF),
+    accent = Color(0xFF234CD4),
+    accentSoft = Color(0xFFEBEFFF),
     compactCallSurface = Color(0xFFDDE6FF),
     positive = Color(0xFF0F8B7C),
     presenceOnline = Color(0xFF137333),
     destructive = Color(0xFFB23B48),
-    callActionSurface = Color(0xFF3D5BD8),
+    callActionSurface = Color(0xFF234CD4),
     callActionContent = Color.White,
 )
 
 private val DarkTokens = NqrbColors(
-    background = Color(0xFF10131C),
+    background = Color(0xFF101625),
     backgroundGlow = Color(0xFF1E294D),
-    surface = Color(0xFF181D2A),
-    elevatedSurface = Color(0xFF202842),
+    surface = Color(0xFF182033),
+    elevatedSurface = Color(0xFF222D46),
     textPrimary = Color(0xFFF3F6FF),
     textSecondary = Color(0xFFC6D0E7),
     disabledContent = Color(0xFF717B92),
     border = Color(0xFF35405D),
     controlOutline = Color(0xFF7582A3),
-    accent = Color(0xFFA8B7FF),
+    accent = Color(0xFFAFC0FF),
     accentSoft = Color(0xFF2A355E),
     compactCallSurface = Color(0xFF26345E),
     positive = Color(0xFF62D6C8),
     presenceOnline = Color(0xFF75E39A),
     destructive = Color(0xFFFFA9AE),
-    callActionSurface = Color(0xFFA8B7FF),
-    callActionContent = Color(0xFF10131C),
+    callActionSurface = Color(0xFFAFC0FF),
+    callActionContent = Color(0xFF101625),
 )
 
 val LocalNqrbColors = staticCompositionLocalOf { DarkTokens }
@@ -135,6 +140,8 @@ fun NqrbTheme(appearance: ResolvedAppearance, content: @Composable () -> Unit) {
             primary = colors.accent,
             onPrimary = colors.background,
             secondary = colors.positive,
+            secondaryContainer = colors.accentSoft,
+            onSecondaryContainer = colors.accent,
             background = colors.background,
             onBackground = colors.textPrimary,
             surface = colors.surface,
@@ -145,12 +152,15 @@ fun NqrbTheme(appearance: ResolvedAppearance, content: @Composable () -> Unit) {
             primaryContainer = colors.accentSoft,
             onPrimaryContainer = colors.textPrimary,
             error = colors.destructive,
+            onError = colors.background,
         )
     } else {
         lightColorScheme(
             primary = colors.accent,
             onPrimary = Color.White,
             secondary = colors.positive,
+            secondaryContainer = colors.accentSoft,
+            onSecondaryContainer = colors.accent,
             background = colors.background,
             onBackground = colors.textPrimary,
             surface = colors.surface,
@@ -161,6 +171,7 @@ fun NqrbTheme(appearance: ResolvedAppearance, content: @Composable () -> Unit) {
             primaryContainer = colors.accentSoft,
             onPrimaryContainer = colors.textPrimary,
             error = colors.destructive,
+            onError = Color.White,
         )
     }
 
@@ -168,6 +179,11 @@ fun NqrbTheme(appearance: ResolvedAppearance, content: @Composable () -> Unit) {
         MaterialTheme(
             colorScheme = materialColors,
             typography = NqrbTypography,
+            shapes = androidx.compose.material3.Shapes(
+                small = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+                medium = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
+                large = androidx.compose.foundation.shape.RoundedCornerShape(20.dp),
+            ),
             content = content,
         )
     }

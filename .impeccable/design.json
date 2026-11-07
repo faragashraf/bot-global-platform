@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-06T12:48:19.422015+00:00",
+  "title": "Design System: NQRB Mobile - Masar",
+  "extensions": {
+    "native": {
+      "scope": "mobile/NqrbMobile only; explicitly excludes ENPO and other products",
+      "platforms": [
+        "ios",
+        "android"
+      ],
+      "sourceOfTruth": "mobile/NqrbMobile/composeApp/src/commonMain/kotlin/com/botglobal/nqrb/app/ui/NqrbTheme.kt",
+      "units": {
+        "type": "sp",
+        "layout": "dp"
+      },
+      "evidence": "nov06-masar-native/native-runtime-final-source3.json",
+      "coverageLimitations": [
+        "iOS software IME not observed through hardware-style Mirroring input",
+        "Expanded/landscape/large-font/screenreader runtime matrix not covered",
+        "Final connected call audio and voice-send tests pending owner"
+      ]
+    },
+    "breakpoints": [
+      {
+        "name": "expanded-navigation",
+        "value": "840dp"
+      }
+    ],
+    "shadows": [
+      {
+        "name": "direct-chat-entry-feedback-only",
+        "value": "6dp",
+        "purpose": "Existing local direct-chat opening/failure feedback; not a global shadow scale"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "NQRB brand mark",
+      "kind": "custom",
+      "description": "Exact original raster through native Image, fit without tint or redraw."
+    },
+    {
+      "name": "Home activity filters",
+      "kind": "chip",
+      "description": "Native wrapping filters with a separate All chats destination."
+    },
+    {
+      "name": "Chat composer",
+      "kind": "input",
+      "description": "Native outlined text composer with existing send and voice controllers; IME-aware."
+    },
+    {
+      "name": "Primary action",
+      "kind": "button",
+      "refersTo": "action-primary",
+      "description": "Semantic native action; no web rendering snippet represents the implementation."
+    }
+  ],
+  "narrative": {
+    "northStar": "Masar",
+    "overview": "**Creative North Star: \"Masar\"**\n\nThis document governs only the NQRB native iOS and Android applications in `mobile/NqrbMobile`. It does not define ENPO, Bot Global web, or another product's identity. The owner's selected direction is a clear, confident path through conversations and calls: a cobalt anchor, calm reading surfaces, navy text and consistent line icons. Operate is the primary mode; scanability and dependable controls take precedence over decoration.\n\nThe NQRB name and original logo remain product identity. The approved Home heading is the Arabic label in `NqrbStrings.homeTitle`, with the English equivalent \"Close to you\". Use the exact original raster through `NqrbBrandMark`; preserve lettering, dots, smile, proportions and colors. Do not recreate the wordmark with Canvas text. This replaces the earlier handmade logo, which the owner rejected.\n\n**Key Characteristics:**\n- Distinct cobalt Home anchor and restrained tonal grouping.\n- Legible Arabic RTL and English LTR using platform sans-serif text.\n- Five stable destinations with consistent reusable line glyphs.\n- Delivery status communicates real state, never decoration.\n",
+    "keyCharacteristics": [
+      "Distinct cobalt Home anchor and restrained tonal grouping.",
+      "Legible Arabic RTL and English LTR using platform sans-serif text.",
+      "Five stable destinations with consistent reusable line glyphs.",
+      "Delivery status communicates real state, never decoration."
+    ],
+    "rules": [
+      {
+        "name": "The Receipt Truth Rule",
+        "body": "Preserve the existing delivery engine semantics: delivered messages use muted DoubleCheck, read messages use the existing blue `#5B7CFF` DoubleCheck, pending/retry/failure uses the existing clock treatment, and incoming messages do not acquire outgoing receipts. Do not recolor or fabricate status to make a screenshot look complete.",
+        "section": "colors"
+      }
+    ],
+    "dos": [
+      "keep NQRB-only branding local to `mobile/NqrbMobile`.",
+      "reuse semantic color roles, localized labels and shared native components.",
+      "preserve actual activity, delivery, call and permission truth.",
+      "inspect actual compact iOS and Android renders after presentation changes."
+    ],
+    "donts": [
+      "apply this document to ENPO or change shared platform engines for styling.",
+      "redraw, stretch, tint or replace the original NQRB logo.",
+      "add another independent safe-area or keyboard-inset owner.",
+      "present a source/build review as full device, audio or Google Play acceptance."
+    ]
+  }
+}

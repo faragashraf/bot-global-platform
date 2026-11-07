@@ -70,4 +70,20 @@ export class AdminCatalogService {
       { withCredentials: true }
     );
   }
+
+  publishProduct(id: string): Observable<AdminCatalogProductDetail> {
+    return this.http.post<AdminCatalogProductDetail>(
+      `/api/admin/catalog/products/${encodeURIComponent(id)}/publish`,
+      null,
+      { withCredentials: true }
+    );
+  }
+
+  archiveProduct(id: string): Observable<AdminCatalogProductDetail> {
+    return this.http.post<AdminCatalogProductDetail>(
+      `/api/admin/catalog/products/${encodeURIComponent(id)}/archive`,
+      null,
+      { withCredentials: true }
+    );
+  }
 }

@@ -214,8 +214,9 @@ public sealed class PublicCatalogQueriesTests
         await using var context = CreateContext();
         var product = Product.Create(Guid.NewGuid(), "invalid-localization", ProductCategory.App);
         product.SetLocalization("en", "Name", "Short", "Description", platforms: ["Web"]);
-        product.SetLocalization("ar", "الاسم", "مختصر", "الوصف", platforms: []);
+        product.SetLocalization("ar", "الاسم", "مختصر", "الوصف", platforms: ["الويب"]);
         product.Publish(DateTimeOffset.UtcNow);
+        product.SetLocalization("ar", "الاسم", "مختصر", "الوصف", platforms: []);
         context.Add(product);
         await context.SaveChangesAsync();
 
@@ -223,6 +224,24 @@ public sealed class PublicCatalogQueriesTests
             CreateQueries(context).GetProductAsync(ProductCategory.App, "invalid-localization"));
 
         Assert.Contains("mismatched English and Arabic platforms", exception.Message);
+    }
+
+    [Fact]
+    public async Task Incomplete_bilingual_display_status_remains_strictly_rejected()
+    {
+        await using var context = CreateContext();
+        var product = Product.Create(Guid.NewGuid(), "invalid-display-status", ProductCategory.App);
+        product.SetLocalization("en", "Name", "Short", "Description");
+        product.SetLocalization("ar", "الاسم", "مختصر", "الوصف");
+        product.Publish(DateTimeOffset.UtcNow);
+        product.SetLocalization("en", "Name", "Short", "Description", "Available");
+        context.Add(product);
+        await context.SaveChangesAsync();
+
+        var exception = await Assert.ThrowsAsync<CatalogDataException>(() =>
+            CreateQueries(context).GetProductAsync(ProductCategory.App, "invalid-display-status"));
+
+        Assert.Contains("incomplete bilingual display status", exception.Message);
     }
 
     private static CatalogDbContext CreateContext()

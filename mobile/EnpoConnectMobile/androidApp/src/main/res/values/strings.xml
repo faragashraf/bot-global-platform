@@ -1,5 +1,7 @@
 <resources>
-    <string name="app_name">ENPO Connect</string>
-    <string name="notification_channel_name">ENPO Connect</string>
+    <string name="app_name" translatable="false">ENPO Connect</string>
+    <string name="notification_channel_name" translatable="false">ENPO Connect</string>
     <string name="notification_channel_description">ENPO Connect notifications</string>
+    <string name="scanner_title" translatable="false">ENPO Connect</string>
+    <string name="scanner_close">Close scanner</string>
 </resources>

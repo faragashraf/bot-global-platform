@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 2,
+  "title": "Design System: ENPO Connect",
+  "platform": "adaptive",
+  "mode": "operate",
+  "direction": "Official Dispatch, Quietly Verified",
+  "seedReference": "seed:a5c94328575195b8",
+  "signatureMove": {
+    "name": "Trust Rail",
+    "description": "A thin leading-edge state rail that connects issuer, trust state and safe action without becoming decorative chrome."
+  },
+  "tokens": {
+    "colors": {
+      "brandGreen": "#008B52",
+      "brandGreenStrong": "#006D40",
+      "brandGreenSoft": "#E3F4EA",
+      "institutionalNavy": "#0B213D",
+      "institutionalNavySoft": "#E8EEF5",
+      "attentionAmber": "#E99A00",
+      "attentionAmberSoft": "#FFF1D2",
+      "pageLight": "#F7F9F8",
+      "surfaceLight": "#FFFFFF",
+      "borderLight": "#DDE5E1",
+      "textLight": "#16231D",
+      "mutedLight": "#5F6F67",
+      "pageDark": "#071812",
+      "surfaceDark": "#10251C",
+      "borderDark": "#2A4437",
+      "textDark": "#E7F0EB",
+      "mutedDark": "#A7B9B0"
+    },
+    "spacingDp": [4, 8, 12, 16, 20, 24, 32],
+    "radiusDp": {
+      "control": 12,
+      "card": 16,
+      "hero": 24
+    },
+    "motionMs": {
+      "feedback": 150,
+      "transition": 220,
+      "success": 320
+    }
+  },
+  "components": [
+    "EnpoAppScaffold",
+    "EnpoCoBrandHeader",
+    "EnpoStatusBanner",
+    "EnpoPrimaryButton",
+    "EnpoSecondaryButton",
+    "EnpoNotificationRow",
+    "EnpoPriorityChip",
+    "EnpoSettingsRow",
+    "EnpoSecurityRow",
+    "EnpoEmptyState"
+  ],
+  "quality": {
+    "minimumAndroidTouchTargetDp": 48,
+    "minimumIosTouchTargetPt": 44,
+    "normalTextContrast": 4.5,
+    "largeTextAndIconContrast": 3.0,
+    "requiredLocales": ["ar", "en"],
+    "requiredAppearances": ["light", "dark", "system"],
+    "androidFontScale": 1.3,
+    "physicalAndroidAcceptance": true
+  }
+}

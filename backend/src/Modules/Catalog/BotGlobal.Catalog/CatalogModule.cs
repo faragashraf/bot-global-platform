@@ -5,6 +5,7 @@ using BotGlobal.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace BotGlobal.Catalog;
 
@@ -34,6 +35,7 @@ public static class CatalogModule
 
         services.AddScoped<IAdminCatalogQueryService, AdminCatalogQueryService>();
         services.AddScoped<IAdminCatalogCommandService, AdminCatalogCommandService>();
+        services.TryAddSingleton(TimeProvider.System);
 
         return services;
     }

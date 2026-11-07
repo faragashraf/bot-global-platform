@@ -1,3 +1,4 @@
+using BotGlobal.Contracts.Mobile;
 using BotGlobal.Communication;
 using BotGlobal.Communication.Application.Chat;
 using Microsoft.Extensions.Configuration;
@@ -20,6 +21,9 @@ public sealed class ChatRuntimeRegistrationTests
         bool canary, string? enabled, bool expected)
     {
         var services = Compose(canary, enabled);
+        Assert.Single(services, x => x.ServiceType == typeof(IChatAccountOperationGate));
+        Assert.Single(services, x => x.ServiceType == typeof(NqrbChatAccountDataEraser));
+        Assert.Single(services, x => x.ServiceType == typeof(IApplicationAccountDeletionHandler) && x.ImplementationType == typeof(NqrbChatAccountDeletionHandler));
         var workers = services.Where(x => x.ServiceType == typeof(IHostedService))
             .Select(x => x.ImplementationType).ToArray();
         Assert.Equal(expected, workers.Contains(typeof(ChatDispatchBackgroundService)));

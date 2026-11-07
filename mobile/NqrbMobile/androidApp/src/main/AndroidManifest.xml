@@ -28,6 +28,12 @@
             android:exported="false"
             android:foregroundServiceType="microphone" />
         <activity
+            android:name=".NqrbIncomingCallActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity="com.botglobal.nqrb.incoming"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+        <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
             android:exported="true"

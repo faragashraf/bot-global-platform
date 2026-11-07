@@ -86,11 +86,17 @@ data class NqrbStrings(
     val clearSearch: String, val showDetails: String, val hideDetails: String,
     val notificationsTitle: String, val notificationsDisabledBody: String, val openNotificationSettings: String,
     val appVersion: String,
+    val recentContact: String, val homeSearch: String, val homeAll: String, val homeAllChats: String, val homeCalls: String, val noKnownActivity: String,
+    val olderCallsInHistory: String, val homeCallsError: String, val homeCallsOffline: String,
+    val ringtoneControlsUnavailable: String, val notificationStatusUnknown: String,
 )
 
 fun nqrbStrings(languageTag: String): NqrbStrings = if (languageTag.startsWith("ar")) ArabicStrings else EnglishStrings
 
 private val ArabicStrings = NqrbStrings(
+    recentContact = "قريبين منك", homeSearch = "ابحث عن شخص أو محادثة", homeAll = "الكل", homeAllChats = "كل المحادثات", homeCalls = "المكالمات", noKnownActivity = "لا يوجد تواصل معروف",
+    olderCallsInHistory = "مكالمات أقدم في سجل الاتصالات", homeCallsError = "تعذّر تحديث آخر المكالمات.", homeCallsOffline = "آخر المكالمات المحفوظة · دون اتصال",
+    ringtoneControlsUnavailable = "تغيير نغمة المكالمات غير متاح على هذا الجهاز. لا تُطبَّق اختيارات نغمات نقرب هنا.", notificationStatusUnknown = "يمكنك مراجعة الإشعارات في إعدادات الجهاز.",
     productName = "Nqrb", productNameArabic = "نقرب", heroEyebrow = "صوت يجمعنا",
     welcomeProductName = "نقرب", welcomeLoading = "جارٍ بدء نقرب",
     heroTitle = "أقرب، أينما كنتم", heroBody = "تجربة اتصال صوتي صُممت لتكون واضحة، هادئة، وإنسانية.",
@@ -226,6 +232,9 @@ private val ArabicStrings = NqrbStrings(
 )
 
 private val EnglishStrings = NqrbStrings(
+    recentContact = "Close to you", homeSearch = "Search people or chats", homeAll = "All", homeAllChats = "All chats", homeCalls = "Calls", noKnownActivity = "No known activity",
+    olderCallsInHistory = "Older calls in call history", homeCallsError = "Recent calls could not refresh.", homeCallsOffline = "Saved recent calls · offline",
+    ringtoneControlsUnavailable = "Changing the call ringtone is unavailable on this device. Nqrb ringtone choices do not apply here.", notificationStatusUnknown = "Review notification access in your device settings.",
     productName = "Nqrb", productNameArabic = "نقرب", heroEyebrow = "VOICE THAT BRINGS US CLOSER",
     welcomeProductName = "Nqrb", welcomeLoading = "Starting Nqrb",
     heroTitle = "Closer, wherever you are", heroBody = "A voice experience designed to feel clear, calm, and human.",

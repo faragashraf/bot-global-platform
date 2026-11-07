@@ -73,6 +73,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
@@ -328,8 +331,7 @@ internal fun NqrbChatListScreen(languageTag: String, snapshot: ChatSnapshot, app
                     Surface(
                         Modifier.fillMaxWidth().clickable { appState.openChat(conversation.conversationId) },
                         color = colors.surface,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, colors.border),
+                        shape = RoundedCornerShape(0.dp),
                     ) {
                         Row(Modifier.padding(NqrbSpacing.Md), verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.size(48.dp).background(colors.accentSoft, CircleShape), contentAlignment = Alignment.Center) {
@@ -345,7 +347,7 @@ internal fun NqrbChatListScreen(languageTag: String, snapshot: ChatSnapshot, app
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
                                     Text(displayName, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
                                         fontWeight = if (unread) FontWeight.Bold else FontWeight.Medium, color = colors.textPrimary,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     if (unreadCount > 0) {
                                         Spacer(Modifier.width(NqrbSpacing.Sm))
                                         NqrbUnreadBadge(unreadCount, strings.unreadCount(unreadCount))
@@ -612,7 +614,7 @@ internal fun NqrbChatThreadScreen(
                 if (recordingState == NqrbChatRecordingState.AutoStoppedPreview) Text(strings.autoStopped, Modifier.padding(NqrbSpacing.Md), color = colors.textSecondary)
                 VoicePreview(it, strings, appState, playback, submitting)
             }
-            else -> Column(Modifier.fillMaxWidth().padding(NqrbSpacing.Md), verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Sm)) {
+            else -> Column(Modifier.fillMaxWidth().background(colors.surface).padding(NqrbSpacing.Md), verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Sm)) {
                 if (recordingState == NqrbChatRecordingState.Recording) {
                     Column(Modifier.fillMaxWidth().semantics { stateDescription = strings.recording; liveRegion = LiveRegionMode.Polite },
                         verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Xs)) {
@@ -740,7 +742,7 @@ internal data class ChatMessageMetadata(
 
 private data class ChatReplyPreview(val author: String, val body: String)
 
-private val NqrbReadReceiptAccent = Color(0xFF5B7CFF)
+internal val NqrbReadReceiptAccent = Color(0xFF5B7CFF)
 private val VoiceWaveformPattern = floatArrayOf(.34f, .58f, .82f, .48f, .72f, .4f, .64f)
 private val ReplySwipeThreshold = 64.dp
 private val ReplySwipeReveal = 88.dp
@@ -803,28 +805,8 @@ private fun replyPreviewFromPending(pending: PendingChatText, strings: NqrbChatS
 
 @Composable
 private fun ChatStatePane(title: String, body: String, modifier: Modifier = Modifier) {
-    val colors = LocalNqrbColors.current
     Box(modifier, contentAlignment = Alignment.Center) {
-        Surface(
-            Modifier.padding(NqrbSpacing.Md).widthIn(max = 360.dp),
-            color = colors.elevatedSurface,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, colors.border),
-        ) {
-            Row(
-                Modifier.padding(NqrbSpacing.Md),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(NqrbSpacing.Md),
-            ) {
-                Box(Modifier.size(40.dp).background(colors.accentSoft, CircleShape), contentAlignment = Alignment.Center) {
-                    NqrbIcon(NqrbGlyph.Chat, null, colors.accent, Modifier.size(22.dp))
-                }
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(NqrbSpacing.Xs)) {
-                    Text(title, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-                    Text(body, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
-                }
-            }
-        }
+        NqrbStatePane(title, body, Modifier.widthIn(max = 440.dp))
     }
 }
 
@@ -843,9 +825,7 @@ private fun ChatHeader(
     val colors = LocalNqrbColors.current
     Surface(
         modifier.fillMaxWidth(),
-        color = colors.elevatedSurface,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, colors.border),
+        color = colors.surface,
     ) {
         Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = NqrbSpacing.Xs), verticalAlignment = Alignment.CenterVertically) {
             IconButton(
@@ -861,9 +841,9 @@ private fun ChatHeader(
             Spacer(Modifier.width(NqrbSpacing.Sm))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text(title, style = MaterialTheme.typography.titleMedium, color = colors.textPrimary,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.labelMedium,
-                    color = if (subtitleOnline) colors.presenceOnline else colors.accent,
+                    color = if (subtitleOnline) colors.presenceOnline else colors.textSecondary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (callTarget != null) {
@@ -1075,17 +1055,19 @@ private fun ChatTextBubble(text: String, mine: Boolean, metadata: ChatMessageMet
     edited: Boolean = false, editedLabel: String = "", deleted: Boolean = false, onLongPress: (() -> Unit)? = null) {
     val colors = LocalNqrbColors.current
     BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart) {
-        val bubbleModifier = Modifier.widthIn(max = maxWidth * .84f).then(
-            if (onLongPress == null) Modifier else Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress)
-        )
-        Surface(bubbleModifier, color = if (mine) colors.accentSoft else colors.surface, shape = RoundedCornerShape(14.dp)) {
-            Column(Modifier.padding(horizontal = NqrbSpacing.Md, vertical = NqrbSpacing.Sm).semantics(mergeDescendants = true) {}) {
-                reply?.let { InlineReplyPreview(it, Modifier.padding(bottom = NqrbSpacing.Xs)) }
-                Text(text, color = if (deleted) colors.textSecondary else colors.textPrimary)
-                if (edited && editedLabel.isNotBlank())
-                    Text(editedLabel, style = MaterialTheme.typography.labelSmall, color = colors.textSecondary)
-                MessageMetadataFooter(metadata, Modifier.align(Alignment.End))
+        Column(Modifier.widthIn(max = maxWidth * .84f), horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val bubbleModifier = if (onLongPress == null) Modifier else Modifier.combinedClickable(onClick = {}, onLongClick = onLongPress)
+            Surface(bubbleModifier, color = if (mine && !deleted) colors.callActionSurface else colors.surface,
+                shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = if (mine) 16.dp else 4.dp, bottomEnd = if (mine) 4.dp else 16.dp)) {
+                Column(Modifier.padding(horizontal = NqrbSpacing.Md, vertical = NqrbSpacing.Sm).semantics(mergeDescendants = true) {}) {
+                    reply?.let { InlineReplyPreview(it, Modifier.padding(bottom = NqrbSpacing.Xs)) }
+                    Text(text, color = if (mine && !deleted) colors.callActionContent else if (deleted) colors.textSecondary else colors.textPrimary)
+                    if (edited && editedLabel.isNotBlank()) Text(editedLabel, style = MaterialTheme.typography.labelSmall,
+                        color = if (mine && !deleted) colors.callActionContent else colors.textSecondary)
+                }
             }
+            MessageMetadataFooter(metadata)
         }
     }
 }
@@ -1093,11 +1075,11 @@ private fun ChatTextBubble(text: String, mine: Boolean, metadata: ChatMessageMet
 @Composable
 private fun InlineReplyPreview(reply: ChatReplyPreview, modifier: Modifier = Modifier) {
     val colors = LocalNqrbColors.current
-    Surface(modifier.fillMaxWidth(), color = colors.surface.copy(alpha = .62f), shape = RoundedCornerShape(10.dp),
+    Surface(modifier.fillMaxWidth(), color = colors.surface, shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, colors.border)) {
         Row(Modifier.padding(horizontal = NqrbSpacing.Sm, vertical = NqrbSpacing.Xs), horizontalArrangement = Arrangement.spacedBy(NqrbSpacing.Sm),
             verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.width(3.dp).height(34.dp).background(colors.accent, RoundedCornerShape(2.dp)))
+            NqrbIcon(NqrbGlyph.Reply, null, colors.accent, Modifier.size(18.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text(reply.author, style = MaterialTheme.typography.labelMedium, color = colors.accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(reply.body, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1120,22 +1102,24 @@ private fun ComposerReplyPreview(reply: ChatReplyPreview, strings: NqrbChatStrin
                 Text(reply.body, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            IconButton(onClick = onCancel, modifier = Modifier.size(44.dp)) {
+            IconButton(onClick = onCancel, modifier = Modifier.size(48.dp)) {
                 NqrbIcon(NqrbGlyph.Close, strings.cancel, colors.textSecondary, Modifier.size(20.dp))
             }
         }
     }
 }
 
+internal fun chatMessageStatusGlyph(status: ChatMessageStatus?): NqrbGlyph? = when (status) {
+    ChatMessageStatus.Delivered, ChatMessageStatus.Read -> NqrbGlyph.DoubleCheck
+    ChatMessageStatus.Pending, ChatMessageStatus.RetryPending, ChatMessageStatus.Failed -> NqrbGlyph.Clock
+    null -> null
+}
+
 @Composable
 private fun MessageMetadataFooter(metadata: ChatMessageMetadata, modifier: Modifier = Modifier) {
     if (metadata.time.isBlank() && metadata.status == null) return
     val colors = LocalNqrbColors.current
-    val glyph = when (metadata.status) {
-        ChatMessageStatus.Delivered, ChatMessageStatus.Read -> NqrbGlyph.DoubleCheck
-        ChatMessageStatus.Pending, ChatMessageStatus.RetryPending, ChatMessageStatus.Failed -> NqrbGlyph.Clock
-        null -> null
-    }
+    val glyph = chatMessageStatusGlyph(metadata.status)
     val tint = when (metadata.status) {
         ChatMessageStatus.Read -> NqrbReadReceiptAccent
         ChatMessageStatus.RetryPending, ChatMessageStatus.Failed -> colors.destructive
@@ -1281,26 +1265,9 @@ private fun RecordingIconButton(label: String, glyph: NqrbGlyph, tint: Color, co
 @Composable
 private fun VoiceWaveform(progress: Float, active: Boolean, enabled: Boolean) {
     val colors = LocalNqrbColors.current
-    val played = if (active) colors.accent else colors.textSecondary
-    val remaining = if (enabled) colors.textSecondary.copy(alpha = .42f) else colors.disabledContent.copy(alpha = .45f)
-    val bars = 28
-    Canvas(Modifier.fillMaxWidth().height(28.dp)) {
-        val gap = size.width / bars
-        val playedBars = (bars * progress.coerceIn(0f, 1f)).toInt()
-        repeat(bars) { index ->
-            val heightRatio = VoiceWaveformPattern[index % VoiceWaveformPattern.size]
-            val x = gap * index + gap / 2f
-            val barHeight = size.height * heightRatio
-            val top = (size.height - barHeight) / 2f
-            drawLine(
-                color = if (index < playedBars) played else remaining,
-                start = Offset(x, top),
-                end = Offset(x, top + barHeight),
-                strokeWidth = 2.4.dp.toPx(),
-                cap = StrokeCap.Round,
-            )
-        }
-    }
+    LinearProgressIndicator(progress = { progress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().height(4.dp),
+        color = if (enabled) colors.accent else colors.disabledContent, trackColor = colors.border)
+
 }
 
 @Composable
@@ -1308,35 +1275,45 @@ private fun VoiceRecordButton(strings: NqrbChatStrings, enabled: Boolean, appSta
     val colors = LocalNqrbColors.current
     val density = LocalDensity.current
     val threshold = with(density) { VoiceRecordLockThreshold.toPx() }
-    IconButton(
-        onClick = {},
-        enabled = enabled,
-        modifier = Modifier
-            .size(48.dp)
-            .background(colors.elevatedSurface, CircleShape)
+    var gestureActive by remember { mutableStateOf(false) }
+    Box(
+        Modifier.size(48.dp).background(colors.accentSoft, CircleShape)
+            .semantics {
+                role = androidx.compose.ui.semantics.Role.Button
+                contentDescription = strings.record
+                if (!enabled) disabled()
+                onClick(strings.record) {
+                    if (!enabled || gestureActive) false else { appState.requestChatVoiceRecording(); true }
+                }
+            }
             .pointerInput(enabled, threshold) {
                 if (!enabled) return@pointerInput
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    appState.requestChatVoiceRecording()
-                    var verticalDrag = 0f
-                    var locked = false
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
-                        if (change == null) continue
-                        verticalDrag += change.positionChange().y
-                        if (!locked && shouldLockVoiceRecordingFromDrag(verticalDrag, threshold)) locked = true
-                        if (change.changedToUpIgnoreConsumed()) {
-                            if (!locked) appState.finishAndSendChatRecording()
-                            break
+                    val down = awaitFirstDown(requireUnconsumed = true)
+                    down.consume()
+                    gestureActive = true
+                    try {
+                        appState.requestChatVoiceRecording()
+                        var verticalDrag = 0f
+                        var locked = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            verticalDrag += change.positionChange().y
+                            if (!locked && shouldLockVoiceRecordingFromDrag(verticalDrag, threshold)) locked = true
+                            val released = change.changedToUpIgnoreConsumed()
+                            change.consume()
+                            if (released) {
+                                if (!locked) appState.finishAndSendChatRecording()
+                                break
+                            }
                         }
-                        change.consume()
-                    }
+                    } finally { gestureActive = false }
                 }
             },
+        contentAlignment = Alignment.Center,
     ) {
-        NqrbIcon(NqrbGlyph.Microphone, strings.record,
+        NqrbIcon(NqrbGlyph.Microphone, null,
             if (enabled) colors.accent else colors.disabledContent, Modifier.size(25.dp))
     }
 }

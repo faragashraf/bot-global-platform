@@ -14,12 +14,40 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.test.assertFalse
 import kotlin.time.Instant
+import kotlinx.coroutines.test.runTest
+import com.botglobal.mobile.platform.calling.CallActivityController
+import com.botglobal.mobile.platform.calling.CallActivityGateway
+import com.botglobal.mobile.platform.calling.UnavailableCallActivityGateway
+import com.botglobal.mobile.platform.calling.CallHistoryPage
+import com.botglobal.mobile.platform.calling.CallHistoryFilter
 
 class NqrbPrivateDirectoryTests {
     private val serverDirectory = CallingDirectorySnapshot(
         CallingDirectoryStatus.Ready,
         listOf(CallableParticipant("saved", "Friend"), CallableParticipant("other", "Stranger")),
     )
+
+    @Test
+    fun overlappingHistoryPagesKeepStableUniqueRowsAndServerOrder() = runTest {
+        fun call(id: String, time: String) = CallHistoryItem(id, "incoming", "Synthetic", "completed", time, 1, 0)
+        val first = call("first", "2026-11-06T10:00:00Z")
+        val overlap = call("overlap", "2026-11-05T10:00:00Z")
+        val last = call("last", "2026-11-04T10:00:00Z")
+        val gateway = object : CallActivityGateway by UnavailableCallActivityGateway {
+            override suspend fun history(page: Int, pageSize: Int, filter: CallHistoryFilter) =
+                if (page == 1) CallHistoryPage(listOf(first, overlap), page, pageSize, true)
+                else CallHistoryPage(listOf(overlap, last), page, pageSize, false)
+        }
+        val controller = CallActivityController(gateway)
+        controller.loadHistory(); controller.loadNextHistoryPage()
+        assertEquals(4, controller.state.value.history.size)
+        val visible = stableCallHistoryRows(controller.state.value.history)
+        assertEquals(listOf("first", "overlap", "last"), visible.map { it.callId })
+        assertEquals(listOf(first, overlap, last), visible)
+        assertEquals(listOf("2026-11-06", "2026-11-05", "2026-11-04"), visible.map { basicCallTime(it.startedAtUtc, "en").dayKey })
+        assertEquals(CallHistoryFilter.All, controller.state.value.historyFilter)
+        assertEquals(2, controller.state.value.historyPage)
+    }
 
     @Test
     fun homeNeverShowsGlobalDirectoryEntriesOutsideThisAccountsContacts() {

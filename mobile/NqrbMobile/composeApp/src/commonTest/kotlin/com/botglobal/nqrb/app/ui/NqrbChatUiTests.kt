@@ -12,6 +12,17 @@ import kotlin.test.assertEquals
 
 class NqrbChatUiTests {
     @Test
+    fun receiptGlyphsPreserveDeliveredReadAndClockSemantics() {
+        assertEquals(NqrbGlyph.DoubleCheck, chatMessageStatusGlyph(ChatMessageStatus.Delivered))
+        assertEquals(NqrbGlyph.DoubleCheck, chatMessageStatusGlyph(ChatMessageStatus.Read))
+        listOf(ChatMessageStatus.Pending, ChatMessageStatus.RetryPending, ChatMessageStatus.Failed).forEach {
+            assertEquals(NqrbGlyph.Clock, chatMessageStatusGlyph(it))
+        }
+        assertEquals(null, chatMessageStatusGlyph(null))
+        assertEquals(androidx.compose.ui.graphics.Color(0xFF5B7CFF), NqrbReadReceiptAccent)
+    }
+
+    @Test
     fun home_excludes_locally_blocked_members_even_when_failed_refresh_retains_online_directory() {
         val participant = com.botglobal.mobile.platform.calling.CallableParticipant(
             "member", "Peer", com.botglobal.mobile.platform.calling.CallingParticipantAvailability.Online,

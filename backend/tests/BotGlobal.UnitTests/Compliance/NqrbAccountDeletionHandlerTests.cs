@@ -1,3 +1,11 @@
+using System.Runtime.CompilerServices;
+using BotGlobal.Identity;
+using BotGlobal.Communication;
+using BotGlobal.Calling;
+using BotGlobal.Games;
+using BotGlobal.Pairing;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using BotGlobal.Calling.Application;
 using BotGlobal.Calling.Domain;
 using BotGlobal.Calling.Infrastructure;
@@ -6,6 +14,7 @@ using BotGlobal.Communication.Application.MobileNotifications;
 using BotGlobal.Contracts.Mobile;
 using BotGlobal.Contracts.Calling;
 using BotGlobal.Contracts.Notifications;
+using BotGlobal.Notifications;
 using BotGlobal.Notifications.Domain;
 using BotGlobal.Notifications.Infrastructure.Persistence;
 using BotGlobal.Pairing.Domain;
@@ -20,6 +29,32 @@ namespace BotGlobal.UnitTests.Compliance;
 
 public sealed class NqrbAccountDeletionHandlerTests
 {
+    [Fact]
+    public void Registered_pipeline_keeps_final_revocation110_before_chat150_and_pairing400_with_workers_disabled()
+    {
+        var values = new Dictionary<string, string?> {
+            ["Database:Provider"] = "PostgreSql", ["Database:CanarySchema:EnsureCreated"] = "true",
+            ["Communication:ChatRuntime:WorkersEnabled"] = "false", ["Firebase:Enabled"] = "false"
+        };
+        foreach (var name in new[] { "Identity", "Communication", "Pairing", "Games", "Notifications" })
+            values["ConnectionStrings:" + name] = "Host=127.0.0.1;Database=chat_rehearsal_never_opened;Username=unused";
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        var services = new ServiceCollection(); services.AddLogging();
+        services.AddIdentityModule(configuration); services.AddCommunicationModule(configuration);
+        services.AddPairingModule(configuration); services.AddCallingModule(configuration); services.AddGamesModule(configuration);
+        services.AddNotificationsModule(configuration);
+        Assert.Single(services, x => x.ServiceType == typeof(IApplicationAccountDeletionAuthorityReader));
+        // Inspect registered static metadata only; never construct hosted services, providers,
+        // voice storage or module DbContexts against these deliberately unused connection strings.
+        var handlers = services.Where(x => x.ServiceType == typeof(IApplicationAccountDeletionHandler))
+            .Select(x => (IApplicationAccountDeletionHandler)RuntimeHelpers.GetUninitializedObject(x.ImplementationType!))
+            .OrderBy(x => x.Order).ToArray();
+        Assert.Equal(new[] { 50, 60, 75, 100, 110, 150, 200, 400 }, handlers.Select(x => x.Order));
+        Assert.Equal(110, handlers.Last(x => x.RevokesAccess).Order);
+        Assert.False(handlers.Single(x => x.Order == 150).RevokesAccess);
+        Assert.False(handlers.Single(x => x.Order == 200).RevokesAccess);
+    }
+
     [Fact]
     public async Task Pairing_deletion_removes_only_owned_device_data_and_rejects_old_credential()
     {

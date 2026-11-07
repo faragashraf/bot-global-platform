@@ -3,10 +3,13 @@ using BotGlobal.Catalog.Domain;
 using BotGlobal.Catalog.Infrastructure;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace BotGlobal.Catalog.Application.Admin;
 
-public sealed class AdminCatalogCommandService(CatalogDbContext dbContext)
+public sealed class AdminCatalogCommandService(
+    CatalogDbContext dbContext,
+    TimeProvider timeProvider)
     : IAdminCatalogCommandService
 {
     public async Task<AdminCatalogCommandResult> CreateAsync(
@@ -23,7 +26,7 @@ public sealed class AdminCatalogCommandService(CatalogDbContext dbContext)
         try
         {
             var product = CreateProduct(Guid.NewGuid(), request!);
-            if (await HasDuplicateIdentityAsync(product, null, cancellationToken))
+            if (await HasDuplicateIdentityAsync(dbContext, product, null, cancellationToken))
             {
                 return DuplicateIdentity();
             }
@@ -55,44 +58,87 @@ public sealed class AdminCatalogCommandService(CatalogDbContext dbContext)
                 shapeError);
         }
 
-        var product = await dbContext.Products
-            .Include(candidate => candidate.Localizations)
-            .Include(candidate => candidate.Links)
-            .AsSplitQuery()
-            .SingleOrDefaultAsync(candidate => candidate.Id == id, cancellationToken);
-
-        if (product is null)
-        {
-            return AdminCatalogCommandResult.Failed(
-                AdminCatalogCommandFailureKind.NotFound,
-                "No catalog product matches the requested identifier.");
-        }
-
-        if (product.PublicationStatus != PublicationStatus.Draft)
-        {
-            return AdminCatalogCommandResult.Failed(
-                AdminCatalogCommandFailureKind.Conflict,
-                "Only draft catalog products can be edited by this capability.");
-        }
-
-        try
+        return await MutateAsync(id, PublicationStatus.Draft, async (context, product) =>
         {
             var existingLinks = product.Links.ToArray();
             ApplyRequest(product, request!, updateIdentity: true);
-            if (await HasDuplicateIdentityAsync(product, product.Id, cancellationToken))
-            {
+            if (await HasDuplicateIdentityAsync(context, product, product.Id, cancellationToken))
                 return DuplicateIdentity();
-            }
 
-            dbContext.ProductLinks.RemoveRange(existingLinks);
-            dbContext.ProductLinks.AddRange(product.Links);
-            await dbContext.SaveChangesAsync(cancellationToken);
-            return AdminCatalogCommandResult.Success(
-                AdminCatalogProductMapper.ToDetail(product));
+            context.ProductLinks.RemoveRange(existingLinks);
+            context.ProductLinks.AddRange(product.Links);
+            return null;
+        }, cancellationToken);
+    }
+
+    public Task<AdminCatalogCommandResult> PublishAsync(Guid id, CancellationToken cancellationToken = default) =>
+        MutateAsync(id, PublicationStatus.Draft, (_, product) =>
+        {
+            product.Publish(timeProvider.GetUtcNow());
+            return Task.FromResult<AdminCatalogCommandResult?>(null);
+        }, cancellationToken, "The product does not satisfy the catalog rules required for publication.");
+
+    public Task<AdminCatalogCommandResult> ArchiveAsync(Guid id, CancellationToken cancellationToken = default) =>
+        MutateAsync(id, PublicationStatus.Published, (_, product) =>
+        {
+            product.Archive();
+            return Task.FromResult<AdminCatalogCommandResult?>(null);
+        }, cancellationToken);
+
+    private async Task<AdminCatalogCommandResult> MutateAsync(
+        Guid id,
+        PublicationStatus requiredStatus,
+        Func<CatalogDbContext, Product, Task<AdminCatalogCommandResult?>> mutate,
+        CancellationToken cancellationToken,
+        string? validationDetail = null)
+    {
+        // A caller can retain a tracked draft across requests. Re-read the entire
+        // aggregate after the write lock in a fresh identity map on relational stores.
+        await using var writer = dbContext.Database.IsRelational() ? dbContext.CreateCommandContext() : null;
+        var context = writer ?? dbContext;
+        var outer = dbContext.Database.CurrentTransaction;
+        if (writer is not null && outer is not null)
+        {
+            writer.Database.SetDbConnection(dbContext.Database.GetDbConnection());
+            await writer.Database.UseTransactionAsync(outer.GetDbTransaction(), cancellationToken);
+        }
+        await using var transaction = writer is not null && outer is null
+            ? await writer.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+
+        if (writer is not null)
+        {
+            // All three writers lock this row before reading its children. This also
+            // serializes edits that change only a translation or a link with publication.
+            var locked = await context.Products
+                .Where(product => product.Id == id && product.PublicationStatus == requiredStatus)
+                .ExecuteUpdateAsync(set => set.SetProperty(
+                    product => product.PublicationStatus, product => product.PublicationStatus), cancellationToken);
+            if (locked == 0)
+                return await context.Products.AnyAsync(product => product.Id == id, cancellationToken)
+                    ? LifecycleConflict("The product is no longer in the required publication state.")
+                    : NotFound();
+        }
+
+        var product = await FindProductAsync(context, id, cancellationToken);
+        if (product is null) return NotFound();
+        if (product.PublicationStatus != requiredStatus)
+            return LifecycleConflict("The product is no longer in the required publication state.");
+
+        try
+        {
+            var failure = await mutate(context, product);
+            if (failure is not null) return failure;
+
+            await context.SaveChangesAsync(cancellationToken);
+            if (transaction is not null) await transaction.CommitAsync(cancellationToken);
+            return AdminCatalogCommandResult.Success(AdminCatalogProductMapper.ToDetail(product));
         }
         catch (CatalogDomainException exception)
         {
-            return DomainValidation(exception);
+            return validationDetail is not null
+                ? AdminCatalogCommandResult.Failed(AdminCatalogCommandFailureKind.Validation, validationDetail)
+                : DomainValidation(exception);
         }
         catch (DbUpdateException exception) when (IsUniqueConstraintViolation(exception))
         {
@@ -151,7 +197,8 @@ public sealed class AdminCatalogCommandService(CatalogDbContext dbContext)
             localization.Platforms,
             localization.Technologies);
 
-    private async Task<bool> HasDuplicateIdentityAsync(
+    private static async Task<bool> HasDuplicateIdentityAsync(
+        CatalogDbContext dbContext,
         Product product,
         Guid? excludedId,
         CancellationToken cancellationToken) =>
@@ -162,6 +209,17 @@ public sealed class AdminCatalogCommandService(CatalogDbContext dbContext)
                     candidate.Slug == product.Slug &&
                     (!excludedId.HasValue || candidate.Id != excludedId.Value),
                 cancellationToken);
+
+    private static async Task<Product?> FindProductAsync(
+        CatalogDbContext dbContext,
+        Guid id,
+        CancellationToken cancellationToken) =>
+        await dbContext.Products
+            .Include(candidate => candidate.Localizations)
+            .Include(candidate => candidate.Links)
+            .Include(candidate => candidate.Media)
+            .AsSplitQuery()
+            .SingleOrDefaultAsync(candidate => candidate.Id == id, cancellationToken);
 
     private static bool InvalidShape(
         IAdminCatalogProductWriteRequest? request,
@@ -225,11 +283,22 @@ public sealed class AdminCatalogCommandService(CatalogDbContext dbContext)
             AdminCatalogCommandFailureKind.Conflict,
             "A catalog product already uses this category and slug.");
 
+    private static AdminCatalogCommandResult NotFound() =>
+        AdminCatalogCommandResult.Failed(
+            AdminCatalogCommandFailureKind.NotFound,
+            "No catalog product matches the requested identifier.");
+
+    private static AdminCatalogCommandResult LifecycleConflict(string detail) =>
+        AdminCatalogCommandResult.Failed(
+            AdminCatalogCommandFailureKind.Conflict,
+            detail);
+
     private static AdminCatalogCommandResult DomainValidation(CatalogDomainException exception) =>
         AdminCatalogCommandResult.Failed(
             AdminCatalogCommandFailureKind.Validation,
             exception.Message);
 
     private static bool IsUniqueConstraintViolation(DbUpdateException exception) =>
-        exception.InnerException is SqlException { Number: 2601 or 2627 };
+        exception.InnerException is SqlException { Number: 2601 or 2627 }
+            or Npgsql.PostgresException { SqlState: Npgsql.PostgresErrorCodes.UniqueViolation, ConstraintName: "UX_Products_Category_Slug" };
 }
