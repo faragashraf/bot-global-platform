@@ -41,6 +41,7 @@ enum class EnpoDestination {
     Theme,
     DeviceStatus,
     PairingInfo,
+    Support,
     About,
 }
 
@@ -73,6 +74,8 @@ class EnpoAppState(
 
     private val mutableBootstrapState = MutableStateFlow<EnpoBootstrapState>(EnpoBootstrapState.Initializing)
     val bootstrapState: StateFlow<EnpoBootstrapState> = mutableBootstrapState.asStateFlow()
+    private val mutableSupportIdentity = MutableStateFlow<EnpoSupportIdentity?>(null)
+    val supportIdentity: StateFlow<EnpoSupportIdentity?> = mutableSupportIdentity.asStateFlow()
 
     private var bootstrapComplete = false
     private var pendingReviewTrigger: ReviewTrigger? = null
@@ -116,6 +119,7 @@ class EnpoAppState(
             EnpoDeviceBootstrapResult.FirebaseAssociationAvailable,
             EnpoDeviceBootstrapResult.DeviceCredentialAvailable -> {
                 pairingCoordinator.initializePaired()
+                mutableSupportIdentity.value = deviceInfrastructure.supportIdentity()
                 navigation.reset(EnpoDestination.Home)
                 ratingInvitation?.recordMeaningfulEvent("enpo:pairing:device")
                 ratingInvitation?.refresh()
@@ -138,6 +142,7 @@ class EnpoAppState(
         unpairCoordinator.resetNotice()
         pairingCoordinator.startPairing(scannerPrompt)
         if (pairingCoordinator.state.value == EnpoPairingState.Paired) {
+            mutableSupportIdentity.value = deviceInfrastructure.supportIdentity()
             mutableBootstrapState.value = EnpoBootstrapState.DeviceCredentialAvailable
             navigation.reset(EnpoDestination.PairingSuccess)
             pendingReviewTrigger = ReviewTrigger.CompletedExperience
@@ -164,6 +169,7 @@ class EnpoAppState(
         ) return
         pairingCoordinator.initializeUnpaired()
         mutableBootstrapState.value = EnpoBootstrapState.Unpaired
+        mutableSupportIdentity.value = null
         mutableSelectedNotificationId.value = null
         pendingReviewTrigger = null
         navigation.reset(EnpoDestination.Pairing)
@@ -273,10 +279,9 @@ class EnpoAppState(
     }
 
     private fun restoredLanguageTag(): String =
-        when (preferences.string(EnpoLegacyStorageCompatibility.LanguagePreferenceKey)) {
-            LegacyEnglish -> EnglishLanguageTag
-            else -> ArabicLanguageTag
-        }
+        languageTagForStoredPreference(
+            preferences.string(EnpoLegacyStorageCompatibility.LanguagePreferenceKey),
+        )
 
     private fun restoredAppearance(): AppearancePreference =
         when (preferences.string(EnpoLegacyStorageCompatibility.ThemePreferenceKey)) {
@@ -295,6 +300,11 @@ class EnpoAppState(
         const val ArabicLanguageTag = "ar"
         const val EnglishLanguageTag = "en"
 
+        fun languageTagForStoredPreference(value: String?): String = when (value) {
+            LegacyEnglish -> EnglishLanguageTag
+            else -> ArabicLanguageTag
+        }
+
         private const val LegacyArabic = "ARABIC"
         private const val LegacyEnglish = "ENGLISH"
         private const val LegacySystem = "SYSTEM"
@@ -309,6 +319,7 @@ class EnpoAppState(
             EnpoDestination.Home,
             EnpoDestination.Notifications,
             EnpoDestination.Settings,
+            EnpoDestination.Support,
         )
     }
 }

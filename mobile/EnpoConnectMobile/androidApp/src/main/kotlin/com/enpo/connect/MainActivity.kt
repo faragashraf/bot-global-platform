@@ -19,7 +19,6 @@ import com.botglobal.mobile.platform.device.AndroidRuntimePermissionController
 import com.botglobal.mobile.platform.device.PermissionKind
 import com.botglobal.mobile.platform.invitations.QrScanResult
 import com.botglobal.mobile.platform.invitations.QrScannerCapability
-import com.botglobal.mobile.platform.notifications.SemanticNotificationDestination
 import com.botglobal.mobile.platform.preferences.AndroidPreferenceStore
 import com.botglobal.mobile.platform.reviews.AndroidPlayReviewPromptLauncher
 import com.botglobal.mobile.platform.reviews.ReviewCoordinator
@@ -28,8 +27,6 @@ import com.botglobal.mobile.platform.reviews.RatingInvitationCoordinator
 import com.botglobal.mobile.platform.reviews.RatingInvitationPolicy
 import com.enpo.connect.app.EnpoConnectApp
 import com.enpo.connect.app.pairing.EnpoPairingCoordinator
-import com.enpo.connect.app.notifications.EnpoNotificationActionHandler
-import com.enpo.connect.app.notifications.EnpoNotificationContract
 import com.enpo.connect.app.notifications.EnpoNotificationPermissionRequester
 import com.enpo.connect.app.state.EnpoLegacyStorageCompatibility
 import com.enpo.connect.app.ui.LocalEnpoArtworkPainter
@@ -77,7 +74,8 @@ class MainActivity : ComponentActivity() {
                             .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                             .setPrompt(prompt)
                             .setBeepEnabled(false)
-                            .setOrientationLocked(true),
+                            .setCaptureActivity(EnpoQrCaptureActivity::class.java)
+                            .setOrientationLocked(false),
                     )
                 }.onFailure {
                     if (qrScanContinuation === continuation) qrScanContinuation = null
@@ -146,7 +144,6 @@ class MainActivity : ComponentActivity() {
                     notificationId = pendingNotificationId.value,
                     onNotificationHandled = { pendingNotificationId.value = null },
                     notificationPermissionRequester = notificationPermissionRequester(preferences),
-                    notificationActionHandler = notificationActionHandler(),
                     onPairingCompleted = enpoApplication::resumePushAfterPairing,
                     onResolvedAppearanceChanged = ::applySystemBarAppearance,
                     reviews = reviewCoordinator,
@@ -210,15 +207,6 @@ class MainActivity : ComponentActivity() {
             true,
         )
         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-    }
-
-    private fun notificationActionHandler(): EnpoNotificationActionHandler {
-        return EnpoNotificationActionHandler { destination ->
-            val url = (destination as? SemanticNotificationDestination.ExternalHttps)?.url
-                ?.let(EnpoNotificationContract::validatedActionUrl)
-                ?: return@EnpoNotificationActionHandler
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-        }
     }
 
     companion object {

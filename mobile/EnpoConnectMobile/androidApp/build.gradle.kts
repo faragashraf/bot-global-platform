@@ -71,6 +71,7 @@ dependencies {
     implementation("com.google.firebase:firebase-appcheck-playintegrity:19.4.1")
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.fragment)
     implementation(libs.compose.uiToolingPreview)
     implementation(libs.zxing.core.api23)
     implementation(libs.zxing.android.embedded) {
@@ -81,6 +82,12 @@ dependencies {
 android {
     namespace = "com.enpo.connect"
     compileSdk = libs.versions.android.compileSdk.get().toInt()
+
+    bundle {
+        language {
+            enableSplit = false
+        }
+    }
 
     defaultConfig {
         applicationId = "com.enpo.connect"

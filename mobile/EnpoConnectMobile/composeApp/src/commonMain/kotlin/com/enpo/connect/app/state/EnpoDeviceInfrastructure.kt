@@ -11,8 +11,15 @@ sealed interface EnpoDeviceBootstrapResult {
     data object CredentialUnreadable : EnpoDeviceBootstrapResult
 }
 
+data class EnpoSupportIdentity(
+    val environment: String,
+    val associationId: String,
+)
+
 fun interface EnpoDeviceInfrastructure {
     suspend fun inspect(): EnpoDeviceBootstrapResult
+
+    suspend fun supportIdentity(): EnpoSupportIdentity? = null
 }
 
 class PlatformEnpoDeviceInfrastructure(

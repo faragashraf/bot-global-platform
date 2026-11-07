@@ -12,14 +12,19 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Notifications
@@ -32,10 +37,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -149,6 +156,7 @@ fun EnpoSplash(strings: EnpoStrings) {
                 modifier = Modifier
                     .align(Alignment.Center)
                     .fillMaxWidth()
+                    .heightIn(max = 148.dp)
                     .padding(horizontal = 24.dp)
                     .graphicsLayer { translationY = -235f },
                 verticalAlignment = Alignment.CenterVertically,
@@ -157,8 +165,9 @@ fun EnpoSplash(strings: EnpoStrings) {
                     painter = enpoArtworkPainter(EnpoArtwork.ConnectLogoDark),
                     contentDescription = EnpoStartupBranding.Connect,
                     modifier = Modifier
-                        .weight(1f)
-                        .height(112.dp)
+                        .weight(2.2f)
+                        .fillMaxHeight()
+                        .padding(vertical = 18.dp)
                         .graphicsLayer {
                             translationX = connectX.value
                             alpha = brandAlpha.value
@@ -179,7 +188,7 @@ fun EnpoSplash(strings: EnpoStrings) {
                     contentDescription = EnpoStartupBranding.EgyptPost,
                     modifier = Modifier
                         .weight(1f)
-                        .height(148.dp)
+                        .fillMaxHeight()
                         .graphicsLayer {
                             translationX = organizationX.value
                             alpha = brandAlpha.value
@@ -220,7 +229,7 @@ fun EnpoBrandHeader(isDark: Boolean) {
                     if (isDark) EnpoArtwork.ConnectLogoDark else EnpoArtwork.ConnectLogoLight,
                 ),
                 contentDescription = "Connect",
-                modifier = Modifier.weight(1f).height(50.dp),
+                modifier = Modifier.weight(2.2f).fillMaxHeight().padding(vertical = 6.dp),
                 contentScale = ContentScale.Fit,
             )
             Box(
@@ -239,7 +248,7 @@ fun EnpoBrandHeader(isDark: Boolean) {
                     },
                 ),
                 contentDescription = "Egypt Post",
-                modifier = Modifier.weight(1f).height(62.dp),
+                modifier = Modifier.weight(1f).fillMaxHeight().padding(vertical = 6.dp),
                 contentScale = ContentScale.Fit,
             )
         }
@@ -254,7 +263,50 @@ fun EnpoPairedScreen(
     onHome: () -> Unit,
     onSettings: () -> Unit,
     onNotifications: () -> Unit,
+    contentKey: Any? = selectedTab,
     content: @Composable ColumnScope.() -> Unit,
+) {
+    val scrollState = remember(contentKey) { ScrollState(0) }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = EnpoDimensions.ContentMaxWidth)
+                    .verticalScroll(scrollState)
+                    .padding(
+                        horizontal = EnpoDimensions.ScreenHorizontalPadding,
+                        vertical = EnpoSpacing.Base,
+                    ),
+                content = content,
+            )
+        }
+        EnpoBottomBar(
+            strings = strings,
+            selectedTab = selectedTab,
+            unreadNotificationCount = unreadNotificationCount,
+            onHome = onHome,
+            onSettings = onSettings,
+            onNotifications = onNotifications,
+        )
+    }
+}
+
+@Composable
+fun EnpoPairedLazyScreen(
+    strings: EnpoStrings,
+    selectedTab: EnpoPairedTab?,
+    unreadNotificationCount: Int,
+    onHome: () -> Unit,
+    onSettings: () -> Unit,
+    onNotifications: () -> Unit,
+    content: LazyListScope.() -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -263,13 +315,19 @@ fun EnpoPairedScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            content = content,
-        )
+        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth()
+                    .widthIn(max = EnpoDimensions.ContentMaxWidth),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                    horizontal = EnpoDimensions.ScreenHorizontalPadding,
+                    vertical = EnpoSpacing.Base,
+                ),
+                content = content,
+            )
+        }
         EnpoBottomBar(
             strings = strings,
             selectedTab = selectedTab,
@@ -290,22 +348,25 @@ private fun EnpoBottomBar(
     onSettings: () -> Unit,
     onNotifications: () -> Unit,
 ) {
+    val navigationColors = NavigationBarItemDefaults.colors(
+        selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        selectedTextColor = MaterialTheme.colorScheme.secondary,
+        indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+        unselectedIconColor = EnpoDesign.colors.textMuted,
+        unselectedTextColor = EnpoDesign.colors.textMuted,
+    )
     NavigationBar {
         NavigationBarItem(
             selected = selectedTab == EnpoPairedTab.Home,
             onClick = onHome,
+            colors = navigationColors,
             icon = { Icon(Icons.Default.Home, contentDescription = strings.home) },
             label = { Text(strings.home, maxLines = 1) },
         )
         NavigationBarItem(
-            selected = selectedTab == EnpoPairedTab.Settings,
-            onClick = onSettings,
-            icon = { Icon(Icons.Default.Settings, contentDescription = strings.settings) },
-            label = { Text(strings.settings, maxLines = 1) },
-        )
-        NavigationBarItem(
             selected = selectedTab == EnpoPairedTab.Notifications,
             onClick = onNotifications,
+            colors = navigationColors,
             icon = {
                 BadgedBox(
                     badge = {
@@ -318,6 +379,13 @@ private fun EnpoBottomBar(
                 }
             },
             label = { Text(strings.notifications, maxLines = 1) },
+        )
+        NavigationBarItem(
+            selected = selectedTab == EnpoPairedTab.Settings,
+            onClick = onSettings,
+            colors = navigationColors,
+            icon = { Icon(Icons.Default.Settings, contentDescription = strings.settings) },
+            label = { Text(strings.settings, maxLines = 1) },
         )
     }
 }

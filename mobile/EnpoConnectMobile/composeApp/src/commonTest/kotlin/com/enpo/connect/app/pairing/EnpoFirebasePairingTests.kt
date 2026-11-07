@@ -173,6 +173,18 @@ class EnpoFirebasePairingTests {
         assertEquals(EnpoDeviceBootstrapResult.FirebaseAssociationAvailable, f.service.inspect())
     }
 
+    @Test fun supportIdentityUsesOnlyTheValidatedDurableAssociation() = runTest {
+        val f = Fixture()
+        assertNull(f.service.supportIdentity())
+        assertNull(f.service.pair(Qr))
+
+        assertEquals("test", f.service.supportIdentity()?.environment)
+        assertEquals("A".repeat(43), f.service.supportIdentity()?.associationId)
+
+        f.stored = f.stored?.copy(firebaseUid = "another")
+        assertNull(f.service.supportIdentity())
+    }
+
     @Test fun malformedResponseNeverPersists() = runTest {
         listOf(Response + ("status" to "pending"), Response + ("stableDeviceId" to Identity.installationId),
             Response + ("associationId" to "legacy-device-id"), Response + ("associationId" to "A".repeat(42) + "B"),

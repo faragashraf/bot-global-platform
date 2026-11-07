@@ -5,6 +5,7 @@ import com.botglobal.mobile.platform.notifications.PushRegistration
 import com.botglobal.mobile.platform.notifications.PushRegistrationOutcome
 import com.enpo.connect.app.state.EnpoDeviceBootstrapResult
 import com.enpo.connect.app.state.EnpoDeviceInfrastructure
+import com.enpo.connect.app.state.EnpoSupportIdentity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -255,6 +256,24 @@ class EnpoFirebasePairing(
             throw cancelled
         } catch (_: Exception) {
             EnpoDeviceBootstrapResult.CredentialUnreadable
+        }
+    }
+
+    override suspend fun supportIdentity(): EnpoSupportIdentity? = operation.withLock {
+        try {
+            if (!configuration.isApproved) return@withLock null
+            val local = identity()
+            if (!local.isValid()) return@withLock null
+            val stored = vault.read() ?: return@withLock null
+            if (!stored.matches(configuration, local, principal.currentUid())) return@withLock null
+            EnpoSupportIdentity(
+                environment = stored.environment,
+                associationId = stored.associationId,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
         }
     }
 
