@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import com.botglobal.mobile.platform.appearance.ResolvedAppearance
 import com.botglobal.mobile.platform.device.AndroidRuntimePermissionController
@@ -20,6 +21,7 @@ import com.botglobal.mobile.platform.device.PermissionKind
 import com.botglobal.mobile.platform.invitations.QrScanResult
 import com.botglobal.mobile.platform.invitations.QrScannerCapability
 import com.botglobal.mobile.platform.preferences.AndroidPreferenceStore
+import com.botglobal.mobile.platform.preferences.PreferenceStore
 import com.botglobal.mobile.platform.reviews.AndroidPlayReviewPromptLauncher
 import com.botglobal.mobile.platform.reviews.ReviewCoordinator
 import com.botglobal.mobile.platform.reviews.ReviewPolicy
@@ -141,6 +143,8 @@ class MainActivity : ComponentActivity() {
                     pairingCoordinator = pairingCoordinator,
                     unpairCoordinator = unpairCoordinator,
                     notificationInbox = enpoApplication.notificationInbox,
+                    pushRegistrationOutcome = enpoApplication.pushRegistrationOutcome.collectAsState().value,
+                    retriesPushRegistrationOnReconnect = BuildConfig.FIREBASE_ENVIRONMENT == "test",
                     notificationId = pendingNotificationId.value,
                     onNotificationHandled = { pendingNotificationId.value = null },
                     notificationPermissionRequester = notificationPermissionRequester(preferences),
@@ -192,7 +196,7 @@ class MainActivity : ComponentActivity() {
     }.getOrDefault("")
 
     private fun notificationPermissionRequester(
-        preferences: AndroidPreferenceStore,
+        preferences: PreferenceStore,
     ) = EnpoNotificationPermissionRequester {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED ||

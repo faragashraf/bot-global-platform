@@ -205,7 +205,9 @@ class EnpoFirebasePairing(
                     response = callable.call("claimConnectPairingV1", payload)
                     break
                 } catch (failure: EnpoFirebaseCallFailure) {
-                    if (failure.code != "unavailable" || attempt == 1) throw failure
+                    if (attempt == 1 || (failure.code != "unavailable" && failure.code != "network-unavailable")) {
+                        throw failure
+                    }
                     retryDelay()
                 }
             }
@@ -236,7 +238,8 @@ class EnpoFirebasePairing(
                 "deadline-exceeded" -> EnpoPairingError.Expired
                 "invalid-argument" -> EnpoPairingError.InvalidQr
                 "failed-precondition", "not-found" -> EnpoPairingError.InvalidExpiredOrAlreadyUsed
-                "unavailable" -> EnpoPairingError.NetworkUnavailable
+                "network-unavailable" -> EnpoPairingError.NetworkUnavailable
+                "unavailable" -> EnpoPairingError.ServerUnavailable
                 else -> EnpoPairingError.ServerError
             }
         } catch (_: Exception) {
@@ -288,6 +291,7 @@ class EnpoFirebasePairing(
             repeat(3) {
                 if (!stored.matches(configuration, local, principal.currentUid())) return@withLock PushRegistrationOutcome.AuthenticationRequired
                 val result = callable.call("updateConnectPushTokenV1", mapOf(
+                    "associationId" to stored.associationId,
                     "ownerExternalSubjectId" to stored.ownerExternalSubjectId,
                     "stableDeviceId" to local.stableDeviceId,
                     "installationId" to local.installationId,
@@ -313,7 +317,7 @@ class EnpoFirebasePairing(
         } catch (failure: EnpoFirebaseCallFailure) {
             when (failure.code) {
                 "unauthenticated", "permission-denied", "not-found", "failed-precondition" -> PushRegistrationOutcome.AuthenticationRequired
-                "unavailable", "deadline-exceeded" -> PushRegistrationOutcome.RetryableFailure
+                "unavailable", "network-unavailable", "deadline-exceeded" -> PushRegistrationOutcome.RetryableFailure
                 else -> PushRegistrationOutcome.Rejected
             }
         } catch (_: Exception) {

@@ -46,6 +46,7 @@ fun EnpoHomeScreen(
     onSettings: () -> Unit,
     onNotifications: () -> Unit,
     onSelectNotification: (String) -> Unit,
+    pushRegistrationMessage: String? = null,
 ) {
     val unreadCount = notifications.count { !it.isRead }
     EnpoPairedScreen(strings, EnpoPairedTab.Home, unreadCount, onHome, onSettings, onNotifications) {
@@ -67,6 +68,15 @@ fun EnpoHomeScreen(
             icon = Icons.Default.Shield,
         )
         Spacer(Modifier.height(EnpoSpacing.Xl))
+        if (pushRegistrationMessage != null) {
+            EnpoStatusBanner(
+                title = strings.pushRegistrationFailureTitle,
+                body = pushRegistrationMessage,
+                kind = EnpoStatusKind.Attention,
+                icon = Icons.Default.NotificationsActive,
+            )
+            Spacer(Modifier.height(EnpoSpacing.Xl))
+        }
         InboxSummaryCard(
             strings = strings,
             unreadCount = unreadCount,

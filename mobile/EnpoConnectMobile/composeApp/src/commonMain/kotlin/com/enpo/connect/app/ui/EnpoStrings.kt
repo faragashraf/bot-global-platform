@@ -1,5 +1,6 @@
 package com.enpo.connect.app.ui
 
+import com.botglobal.mobile.platform.notifications.PushRegistrationOutcome
 import com.enpo.connect.app.state.EnpoBootstrapState
 import com.enpo.connect.app.pairing.EnpoPairingError
 import com.enpo.connect.app.pairing.EnpoPairingState
@@ -37,6 +38,10 @@ data class EnpoStrings(
     val soundBell: String,
     val soundPing: String,
     val notificationInboxSubtitle: String,
+    val pushRegistrationFailureTitle: String,
+    val pushRegistrationUnavailable: String,
+    val pushRegistrationRetryOnReconnect: String,
+    val pushRegistrationNeedsSupport: String,
     val noNotifications: String,
     val unread: String,
     val read: String,
@@ -172,6 +177,10 @@ data class EnpoStrings(
         soundBell,
         soundPing,
         notificationInboxSubtitle,
+        pushRegistrationFailureTitle,
+        pushRegistrationUnavailable,
+        pushRegistrationRetryOnReconnect,
+        pushRegistrationNeedsSupport,
         noNotifications,
         unread,
         read,
@@ -283,6 +292,21 @@ data class EnpoStrings(
         EnpoBootstrapState.Error -> initializationError
     }
 
+    fun pushRegistrationMessage(
+        outcome: PushRegistrationOutcome?,
+        retriesPushRegistrationOnReconnect: Boolean = false,
+    ): String? = when (outcome) {
+        PushRegistrationOutcome.RetryableFailure -> if (retriesPushRegistrationOnReconnect) {
+            pushRegistrationRetryOnReconnect
+        } else {
+            pushRegistrationUnavailable
+        }
+        PushRegistrationOutcome.AuthenticationRequired,
+        PushRegistrationOutcome.Rejected,
+        -> pushRegistrationNeedsSupport
+        else -> null
+    }
+
     fun pairingStateText(state: EnpoPairingState): String = when (state) {
         EnpoPairingState.Unpaired -> unpaired
         EnpoPairingState.Scanning -> scanning
@@ -363,6 +387,10 @@ private val ArabicStrings = EnpoStrings(
     soundBell = "جرس",
     soundPing = "نبضة",
     notificationInboxSubtitle = "التعليمات والتنبيهات الواردة من الجهة",
+    pushRegistrationFailureTitle = "تعذّر تسجيل الإشعارات",
+    pushRegistrationUnavailable = "لم يكتمل تسجيل الإشعارات. افتح التطبيق مرة أخرى بعد قليل للمحاولة. جهازك ما زال مرتبطاً.",
+    pushRegistrationRetryOnReconnect = "جهازك ما زال مرتبطًا. سيعيد التطبيق محاولة تسجيل الإشعارات تلقائيًا عند عودة الاتصال بالإنترنت.",
+    pushRegistrationNeedsSupport = "جهازك مرتبط، لكن لم يكتمل تسجيله لاستقبال الإشعارات. تواصل مع الدعم.",
     noNotifications = "لا توجد إشعارات حالياً.",
     unread = "غير مقروء",
     read = "مقروء",
@@ -452,11 +480,11 @@ private val ArabicStrings = EnpoStrings(
     continueToApp = "الدخول إلى ENPO Connect",
     invalidQr = "رمز QR غير صالح. اعرض رمز ربط جديد من Connect V2.",
     unsupportedQr = "هذا الرمز ليس رمز ربط Connect V2.",
-    challengeUnavailable = "انتهت صلاحية رمز الربط أو سبق استخدامه أو لم يعد صالحاً. أنشئ رمزاً جديداً.",
-    pairingUnauthorized = "خدمة الربط رفضت الطلب. حاول لاحقاً أو تواصل مع الدعم.",
+    challengeUnavailable = "لم يعد رمز الربط صالحاً. أنشئ رمزاً جديداً من صفحة الأمان والموبايل في Connect ثم امسحه.",
+    pairingUnauthorized = "تعذّر التحقق من طلب الربط. أنشئ رمزاً جديداً من Connect. إذا تكرر الخطأ، تواصل مع الدعم.",
     networkUnavailable = "تعذر الوصول إلى الشبكة. تحقق من الاتصال ثم حاول مرة أخرى.",
     pairingTimeout = "انتهت مهلة الاتصال. تحقق من الشبكة ثم حاول مرة أخرى.",
-    serverUnavailable = "خدمة الربط غير متاحة مؤقتاً. حاول مرة أخرى لاحقاً.",
+    serverUnavailable = "خدمة ربط الجهاز غير متاحة الآن. حاول مرة أخرى بعد قليل. إذا استمر الخطأ، تواصل مع الدعم.",
     persistenceFailure = "اكتمل رد الخدمة لكن تعذر تأمين بيانات الجهاز. لا تحذف التطبيق وتواصل مع الدعم.",
     cameraPermissionDenied = "يلزم السماح بالكاميرا لمسح الرمز. فعّل الإذن من إعدادات الجهاز إذا كان محظوراً.",
     cameraUnavailable = "الكاميرا غير متاحة على هذا الجهاز.",
@@ -499,6 +527,10 @@ private val EnglishStrings = EnpoStrings(
     soundBell = "Bell",
     soundPing = "Ping",
     notificationInboxSubtitle = "Instructions and alerts from your organization",
+    pushRegistrationFailureTitle = "Notification registration failed",
+    pushRegistrationUnavailable = "Notification registration did not finish. Reopen the app in a few minutes to retry. Your device is still linked.",
+    pushRegistrationRetryOnReconnect = "Your device is still linked. The app will retry registration automatically when your internet connection returns.",
+    pushRegistrationNeedsSupport = "Your device is linked, but notification registration did not finish. Contact support.",
     noNotifications = "There are no notifications yet.",
     unread = "Unread",
     read = "Read",
@@ -588,11 +620,11 @@ private val EnglishStrings = EnpoStrings(
     continueToApp = "Enter ENPO Connect",
     invalidQr = "This QR code is invalid. Display a fresh pairing code from Connect V2.",
     unsupportedQr = "This is not a Connect V2 pairing code.",
-    challengeUnavailable = "This pairing code expired, was already used, or is no longer valid. Create a fresh code.",
-    pairingUnauthorized = "The pairing service rejected the request. Try later or contact support.",
+    challengeUnavailable = "This pairing code is no longer valid. Create a new code on the Security and Mobile page in Connect, then scan it.",
+    pairingUnauthorized = "The pairing request could not be verified. Create a new code in Connect. If the problem continues, contact support.",
     networkUnavailable = "The network is unavailable. Check the connection and try again.",
     pairingTimeout = "The connection timed out. Check the network and try again.",
-    serverUnavailable = "The pairing service is temporarily unavailable. Try again later.",
+    serverUnavailable = "The device pairing service is temporarily unavailable. Try again in a few minutes. If the problem continues, contact support.",
     persistenceFailure = "The service replied, but device data could not be secured. Keep the app installed and contact support.",
     cameraPermissionDenied = "Camera permission is required. Enable it in device settings if it is blocked.",
     cameraUnavailable = "The camera is unavailable on this device.",

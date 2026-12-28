@@ -60,6 +60,8 @@ class AndroidFirebaseMessagingRuntime(
         coordinator.activate()
     }
 
+    suspend fun recoverRegistration() = coordinator.recoverRegistration()
+
     override suspend fun deactivate() = coordinator.deactivate()
 
     override suspend fun clearLocalState() = coordinator.clearLocalState()
@@ -128,10 +130,6 @@ private class AndroidFirebaseRegistrationClient : FirebaseRegistrationClient {
     override suspend fun unregister() {
         FirebaseMessaging.getInstance().unregister().awaitCompletion()
     }
-
-    @Suppress("DEPRECATION")
-    override suspend fun token(): String? =
-        FirebaseMessaging.getInstance().token.awaitCompletion()
 }
 
 private suspend fun <T> Task<T>.awaitCompletion(): T = suspendCancellableCoroutine { continuation ->

@@ -22,6 +22,10 @@ val enpoProductionPublicBaseUrl = "https://api.botglobalservice.com"
 val enpoDebugPublicBaseUrl = providers.gradleProperty("enpoDebugPublicBaseUrl")
     .orElse(providers.environmentVariable("ENPO_DEBUG_PUBLIC_BASE_URL"))
     .getOrElse(enpoProductionPublicBaseUrl)
+val enpoSparkInboxServerId = providers.gradleProperty("enpoSparkInboxServerId").getOrElse("")
+check(enpoSparkInboxServerId.isEmpty() || enpoSparkInboxServerId.matches(Regex("[a-z0-9][a-z0-9-]{0,79}"))) {
+    "ENPO Spark inbox requires a canonical TEST server ID."
+}
 val enpoFirebaseEmulatorEnabledText = providers.gradleProperty("enpoFirebaseEmulatorEnabled")
     .orElse(providers.environmentVariable("ENPO_FIREBASE_EMULATOR_ENABLED"))
     .getOrElse("false")
@@ -70,6 +74,8 @@ dependencies {
     implementation("com.google.firebase:firebase-functions:22.1.1")
     implementation("com.google.firebase:firebase-appcheck-playintegrity:19.4.1")
     implementation(libs.kotlinx.serialization.json)
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.fragment)
     implementation(libs.compose.uiToolingPreview)
@@ -112,6 +118,7 @@ android {
     buildTypes {
         getByName("debug") {
             applicationIdSuffix = ".test"
+            buildConfigField("String", "SPARK_INBOX_SERVER_ID", enpoSparkInboxServerId.asBuildConfigString())
             buildConfigField("String", "FIREBASE_ENVIRONMENT", "test".asBuildConfigString())
             buildConfigField("boolean", "FIREBASE_EMULATOR_ENABLED", enpoFirebaseEmulatorEnabled.toString())
             buildConfigField("String", "FIREBASE_EMULATOR_HOST", enpoFirebaseEmulatorHost.asBuildConfigString())
@@ -120,6 +127,7 @@ android {
             buildConfigField("String", "NETWORK_ENVIRONMENT", "development".asBuildConfigString())
         }
         getByName("release") {
+            buildConfigField("String", "SPARK_INBOX_SERVER_ID", "".asBuildConfigString())
             buildConfigField("String", "FIREBASE_ENVIRONMENT", "production".asBuildConfigString())
             buildConfigField("boolean", "FIREBASE_EMULATOR_ENABLED", "false")
             buildConfigField("String", "FIREBASE_EMULATOR_HOST", "".asBuildConfigString())

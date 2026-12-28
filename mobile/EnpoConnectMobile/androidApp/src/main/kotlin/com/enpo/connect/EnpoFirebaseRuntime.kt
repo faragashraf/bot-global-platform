@@ -18,6 +18,7 @@ import com.enpo.connect.app.pairing.EnpoSingleFlightFirebasePrincipal
 import com.enpo.connect.app.pairing.EnpoPairingDeviceInfo
 import com.google.android.gms.tasks.Task
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
@@ -25,6 +26,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.functions.FirebaseFunctions
 import com.google.firebase.functions.FirebaseFunctionsException
 import java.io.File
+import java.io.IOException
 import java.security.KeyStore
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -81,6 +83,9 @@ fun createEnpoFirebasePairing(context: Context, applicationScope: CoroutineScope
             PlayIntegrityAppCheckProviderFactory.getInstance(),
         )
     }
+    val sparkInbox = BuildConfig.SPARK_INBOX_SERVER_ID.takeIf { BuildConfig.DEBUG && it.isNotEmpty() }?.let {
+        AndroidEnpoSparkInbox(auth, FirebaseAppCheck.getInstance(app), configuration, it)
+    }
     return EnpoFirebasePairing(
         configuration = configuration,
         identity = identity,
@@ -95,6 +100,8 @@ fun createEnpoFirebasePairing(context: Context, applicationScope: CoroutineScope
                         ?: throw EnpoFirebaseCallFailure("unauthenticated")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (_: FirebaseNetworkException) {
+                    throw EnpoFirebaseCallFailure("network-unavailable")
                 } catch (_: Exception) {
                     throw EnpoFirebaseCallFailure("unauthenticated")
                 }
@@ -104,6 +111,7 @@ fun createEnpoFirebasePairing(context: Context, applicationScope: CoroutineScope
             check(configuration.isApproved)
             check(name == "claimConnectPairingV1" || name == "updateConnectPushTokenV1")
             try {
+                if (sparkInbox != null) return@EnpoFirebaseCallable sparkInbox.call(name, payload)
                 val data = functions.getHttpsCallable(name).apply {
                     setTimeout(20, TimeUnit.SECONDS)
                 }.call(payload).awaitEnpo().data
@@ -113,10 +121,17 @@ fun createEnpoFirebasePairing(context: Context, applicationScope: CoroutineScope
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: FirebaseFunctionsException) {
+                if (failure.cause is FirebaseNetworkException || failure.cause is IOException) {
+                    throw EnpoFirebaseCallFailure("network-unavailable")
+                }
                 // SDK error messages/details can contain payloads. Preserve only typed codes.
                 throw EnpoFirebaseCallFailure(failure.code.name.lowercase().replace('_', '-'))
             } catch (failure: EnpoFirebaseCallFailure) {
                 throw failure
+            } catch (_: FirebaseNetworkException) {
+                throw EnpoFirebaseCallFailure("network-unavailable")
+            } catch (_: IOException) {
+                throw EnpoFirebaseCallFailure("network-unavailable")
             } catch (_: Exception) {
                 throw EnpoFirebaseCallFailure("unavailable")
             }
@@ -242,7 +257,7 @@ internal class AndroidEnpoFirebaseVault(context: Context) : EnpoFirebaseAssociat
     }
 }
 
-private suspend fun <T> Task<T>.awaitEnpo(): T = suspendCancellableCoroutine { continuation ->
+internal suspend fun <T> Task<T>.awaitEnpo(): T = suspendCancellableCoroutine { continuation ->
     addOnCompleteListener { completed ->
         if (!continuation.isActive) return@addOnCompleteListener
         if (completed.isSuccessful) continuation.resume(completed.result)

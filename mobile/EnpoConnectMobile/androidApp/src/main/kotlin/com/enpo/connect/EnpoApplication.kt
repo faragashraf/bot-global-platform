@@ -1,15 +1,22 @@
 package com.enpo.connect
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import com.botglobal.mobile.platform.networking.NetworkEnvironment
 import com.botglobal.mobile.platform.notifications.AndroidDeviceCredentialStorageConfig
 import com.botglobal.mobile.platform.notifications.AndroidPreferenceNotificationInbox
 import com.botglobal.mobile.platform.notifications.AndroidSecureMobileDeviceCredentialVault
+import com.botglobal.mobile.platform.notifications.PushDestination
+import com.botglobal.mobile.platform.notifications.PushRegistration
 import com.botglobal.mobile.platform.notifications.PushRegistrationController
+import com.botglobal.mobile.platform.notifications.PushRegistrationOutcome
 import com.botglobal.mobile.platform.notifications.SemanticPushMessageHandler
 import com.botglobal.mobile.platform.notifications.firebase.AndroidFirebaseMessagingRuntime
 import com.botglobal.mobile.platform.notifications.firebase.FirebaseMessagingRuntimeOwner
 import com.botglobal.mobile.platform.preferences.AndroidPreferenceStore
+import com.botglobal.mobile.platform.preferences.PreferenceStore
 import com.enpo.connect.app.network.EnpoNetworkConfiguration
 import com.enpo.connect.app.notifications.EnpoNotificationContract
 import com.enpo.connect.app.notifications.EnpoPairedPushGate
@@ -26,8 +33,22 @@ import kotlinx.coroutines.launch
 
 class EnpoApplication : Application(), FirebaseMessagingRuntimeOwner {
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pushRegistration = EnpoPushRegistrationLifecycle(
+        scope = applicationScope,
+        canActivate = { resumeAfterPairing ->
+            (resumeAfterPairing || !pairedPushGate.isBlocked()) &&
+                firebasePairing.inspect() == EnpoDeviceBootstrapResult.FirebaseAssociationAvailable
+        },
+        activate = { resumeAfterPairing ->
+            if (resumeAfterPairing) pairedPushGate.resume()
+            firebaseMessagingRuntime.activate()
+        },
+        recover = { firebaseMessagingRuntime.recoverRegistration() },
+    )
 
-    lateinit var preferences: AndroidPreferenceStore
+    val pushRegistrationOutcome = pushRegistration.outcome
+
+    lateinit var preferences: PreferenceStore
         private set
     lateinit var credentialVault: AndroidSecureMobileDeviceCredentialVault
         private set
@@ -47,10 +68,15 @@ class EnpoApplication : Application(), FirebaseMessagingRuntimeOwner {
 
     override fun onCreate() {
         super.onCreate()
-        preferences = AndroidPreferenceStore(
+        val storedPreferences = AndroidPreferenceStore(
             this,
             EnpoLegacyStorageCompatibility.ApplicationPreferencesFile,
         )
+        preferences = if (BuildConfig.FIREBASE_ENVIRONMENT == "test") {
+            EnpoAndroidSoundPreferenceStore(storedPreferences)
+        } else {
+            storedPreferences
+        }
         credentialVault = AndroidSecureMobileDeviceCredentialVault(
             this,
             AndroidDeviceCredentialStorageConfig(
@@ -86,7 +112,12 @@ class EnpoApplication : Application(), FirebaseMessagingRuntimeOwner {
         )
         firebaseMessagingRuntime = AndroidFirebaseMessagingRuntime(
             context = this,
-            registrationController = PushRegistrationController(firebasePairing),
+            registrationController = PushRegistrationController(
+                object : PushRegistration by firebasePairing {
+                    override suspend fun register(destination: PushDestination): PushRegistrationOutcome =
+                        pushRegistration.register { firebasePairing.register(destination) }
+                },
+            ),
             messageHandler = pairedPushGate,
         )
         unpairCoordinator = EnpoDeviceUnpairCoordinator(
@@ -94,26 +125,46 @@ class EnpoApplication : Application(), FirebaseMessagingRuntimeOwner {
             credentialVault = credentialVault,
             firebaseInstallation = true,
         )
+        if (BuildConfig.FIREBASE_ENVIRONMENT == "test") {
+            getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
+                EnpoDefaultNetworkCallback(pushRegistration::onValidatedInternetChanged),
+            )
+        }
         activatePushIfPaired()
     }
 
     fun activatePushIfPaired() {
-        applicationScope.launch {
-            if (!pairedPushGate.isBlocked() &&
-                firebasePairing.inspect() == EnpoDeviceBootstrapResult.FirebaseAssociationAvailable
-            ) {
-                runCatching { firebaseMessagingRuntime.activate() }
-            }
-        }
+        applicationScope.launch { pushRegistration.activateIfPaired() }
     }
 
     fun resumePushAfterPairing() {
-        applicationScope.launch {
-            runCatching {
-                check(firebasePairing.inspect() == EnpoDeviceBootstrapResult.FirebaseAssociationAvailable)
-                pairedPushGate.resume()
-                firebaseMessagingRuntime.activate()
-            }
-        }
+        applicationScope.launch { pushRegistration.activateIfPaired(resumeAfterPairing = true) }
+    }
+}
+
+/** One callback for the application process. Only capabilities can confirm Internet access. */
+private class EnpoDefaultNetworkCallback(
+    private val onValidatedInternetChanged: (Boolean) -> Unit,
+) : ConnectivityManager.NetworkCallback() {
+    private var defaultNetwork: Network? = null
+
+    override fun onAvailable(network: Network) {
+        if (defaultNetwork == network) return
+        defaultNetwork = network
+        onValidatedInternetChanged(false)
+    }
+
+    override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+        if (defaultNetwork != network) return
+        onValidatedInternetChanged(
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+        )
+    }
+
+    override fun onLost(network: Network) {
+        if (defaultNetwork != network) return
+        defaultNetwork = null
+        onValidatedInternetChanged(false)
     }
 }

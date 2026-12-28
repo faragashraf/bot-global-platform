@@ -23,6 +23,7 @@ import com.botglobal.mobile.platform.localization.ContentDirection
 import com.botglobal.mobile.platform.notifications.InMemoryNotificationInbox
 import com.botglobal.mobile.platform.notifications.InMemoryMobileDeviceCredentialVault
 import com.botglobal.mobile.platform.notifications.NotificationInbox
+import com.botglobal.mobile.platform.notifications.PushRegistrationOutcome
 import com.botglobal.mobile.platform.notifications.SemanticNotification
 import com.botglobal.mobile.platform.notifications.isSemanticNotificationId
 import com.botglobal.mobile.platform.preferences.InMemoryPreferenceStore
@@ -86,6 +87,8 @@ fun EnpoConnectApp(
     reviews: ReviewCoordinator? = null,
     ratingInvitation: RatingInvitationCoordinator? = null,
     onRateApp: () -> Boolean = { false },
+    pushRegistrationOutcome: PushRegistrationOutcome? = null,
+    retriesPushRegistrationOnReconnect: Boolean = false,
 ) {
     val state = remember(preferences, deviceInfrastructure, networkConfiguration, pairingCoordinator, unpairCoordinator, reviews, ratingInvitation) {
         EnpoAppState(preferences, deviceInfrastructure, networkConfiguration, pairingCoordinator, unpairCoordinator, reviews,
@@ -165,6 +168,8 @@ fun EnpoConnectApp(
                             pairingState = pairingState,
                             unpairState = unpairState,
                             notificationsEnabled = notificationsEnabled,
+                            pushRegistrationOutcome = pushRegistrationOutcome,
+                            retriesPushRegistrationOnReconnect = retriesPushRegistrationOnReconnect,
                             notificationSound = notificationSound,
                             notifications = notifications,
                             selectedNotificationId = selectedNotificationId,
@@ -232,6 +237,8 @@ private fun EnpoShell(
     pairingState: EnpoPairingState,
     unpairState: EnpoDeviceUnpairState,
     notificationsEnabled: Boolean,
+    pushRegistrationOutcome: PushRegistrationOutcome?,
+    retriesPushRegistrationOnReconnect: Boolean,
     notificationSound: EnpoNotificationSound,
     notifications: List<SemanticNotification>,
     selectedNotificationId: String?,
@@ -273,6 +280,11 @@ private fun EnpoShell(
             isArabic = selectedLanguage == EnpoAppState.ArabicLanguageTag,
             bootstrapState = bootstrapState,
             notifications = notifications,
+            pushRegistrationMessage = if (notificationsEnabled) {
+                strings.pushRegistrationMessage(pushRegistrationOutcome, retriesPushRegistrationOnReconnect)
+            } else {
+                null
+            },
             onHome = onHome,
             onSettings = openSettings,
             onNotifications = onOpenNotifications,

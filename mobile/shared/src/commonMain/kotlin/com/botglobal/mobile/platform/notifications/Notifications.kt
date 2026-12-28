@@ -355,6 +355,12 @@ class PushRegistrationController(
         }
     }
 
+    /** Retries the current destination and returns whether the active client needs one from its provider. */
+    suspend fun retryRegistration(): Boolean = mutex.withLock {
+        registerAvailableDestination()
+        active && availableDestination == null
+    }
+
     suspend fun destinationAvailable(destination: PushDestination) {
         mutex.withLock {
             availableDestination = destination

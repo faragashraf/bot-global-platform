@@ -15,7 +15,6 @@ internal interface FirebaseDestinationStore {
 internal interface FirebaseRegistrationClient {
     suspend fun register()
     suspend fun unregister()
-    suspend fun token(): String?
 }
 
 internal class FirebaseRegistrationCoordinator(
@@ -28,10 +27,12 @@ internal class FirebaseRegistrationCoordinator(
         store.read()
             ?.takeIf(String::isNotBlank)
             ?.let { controller.destinationAvailable(it.asDestination()) }
+        // In FID mode the SDK delivers the current identifier through onRegistered.
         client.register()
-        client.token()
-            ?.takeIf(String::isNotBlank)
-            ?.let { onRegistered(it) }
+    }
+
+    suspend fun recoverRegistration() {
+        if (controller.retryRegistration()) client.register()
     }
 
     override suspend fun deactivate(): PushRegistrationOutcome {

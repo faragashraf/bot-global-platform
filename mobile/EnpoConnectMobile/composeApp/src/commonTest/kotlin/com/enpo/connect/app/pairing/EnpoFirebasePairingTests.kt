@@ -255,11 +255,16 @@ class EnpoFirebasePairingTests {
         assertEquals(1, f.delays)
     }
 
-    @Test fun repeatedTransientFailureStopsAtTwoCalls() = runTest {
-        val f = Fixture().apply { handler = { _, _ -> throw EnpoFirebaseCallFailure("unavailable") } }
-        assertEquals(EnpoPairingError.NetworkUnavailable, f.service.pair(Qr))
-        assertEquals(2, f.calls.size)
-        assertNull(f.stored)
+    @Test fun repeatedTransientFailuresReturnTheMatchingRecoveryMessageAfterTwoCalls() = runTest {
+        listOf(
+            "unavailable" to EnpoPairingError.ServerUnavailable,
+            "network-unavailable" to EnpoPairingError.NetworkUnavailable,
+        ).forEach { (code, expected) ->
+            val f = Fixture().apply { handler = { _, _ -> throw EnpoFirebaseCallFailure(code) } }
+            assertEquals(expected, f.service.pair(Qr))
+            assertEquals(2, f.calls.size)
+            assertNull(f.stored)
+        }
     }
 
     @Test fun expiryAuthAndRejectionNeverRetry() = runTest {
